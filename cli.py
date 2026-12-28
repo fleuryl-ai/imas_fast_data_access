@@ -2,26 +2,41 @@
 
 Usage :
     imas-zarr-serialize uris.txt --zarr-path /tmp/test_imas_cache.zarr --ids magnetics,calorimetry
+    imas-zarr-serialize uris.txt --zarr-path /tmp/test_imas_cache.zarr --force
 
-Le fichier d'URIs contient une URI par ligne ; les lignes vides et celles
-commençant par '#' sont ignorées.
+Format du fichier d'URIs : une ligne par URI, avec en option un filtre d'IDS
+pour cette URI séparé par '|' :
+    imas:hdf5?path=/chemin/vers/run/0 | magnetics,calorimetry
+    imas:hdf5?path=/autre/run/0
+Les lignes vides et celles commençant par '#' sont ignorées. Le filtre par
+ligne prend le pas sur l'option globale --ids.
 """
 
 import argparse
 import sys
-from typing import List, Optional
+from typing import Dict, List, Optional, Tuple
 
 from imas_zarr_cache import serialize_uris_to_zarr
 
 
-def read_uri_file(path: str) -> List[str]:
+def read_uri_file(path: str) -> Tuple[List[str], Dict[str, Optional[List[str]]]]:
+    """Retourne (uris, ids_by_uri) ; ids_by_uri ne contient que les lignes avec '|'."""
     uris: List[str] = []
+    ids_by_uri: Dict[str, Optional[List[str]]] = {}
     with open(path, "r", encoding="utf-8") as fh:
         for line in fh:
             line = line.strip()
-            if line and not line.startswith("#"):
+            if not line or line.startswith("#"):
+                continue
+            if "|" in line:
+                uri_part, ids_part = line.split("|", 1)
+                uri = uri_part.strip()
+                ids = [item.strip() for item in ids_part.split(",") if item.strip()]
+                uris.append(uri)
+                ids_by_uri[uri] = ids or None
+            else:
                 uris.append(line)
-    return uris
+    return uris, ids_by_uri
 
 
 def _split_csv(value: Optional[str]) -> Optional[List[str]]:
@@ -40,7 +55,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         default="/tmp/test_imas_cache.zarr",
         help="Dossier de sortie du store Zarr (défaut : /tmp/test_imas_cache.zarr).",
     )
-    parser.add_argument("--ids", help="IDS à sérialiser, séparés par des virgules (défaut : tous).")
+    parser.add_argument(
+        "--ids",
+        help="IDS à sérialiser par défaut (séparés par des virgules, défaut : tous). "
+        "Surpassé par le filtre '|' d'une ligne du fichier d'URIs.",
+    )
     parser.add_argument("--tensors", help="Tenseurs exacts à sérialiser, séparés par des virgules (défaut : tous).")
     parser.add_argument(
         "--chunk-size-0",
@@ -48,9 +67,14 @@ def main(argv: Optional[List[str]] = None) -> int:
         default=8192,
         help="Taille du chunk sur l'axe 0 des 'values' Zarr (défaut : 8192).",
     )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Resérialiser même si l'URI est déjà présente avec le même filtre d'IDS.",
+    )
     args = parser.parse_args(argv)
 
-    uris = read_uri_file(args.uri_file)
+    uris, ids_by_uri = read_uri_file(args.uri_file)
     if not uris:
         print(f"Aucune URI trouvée dans {args.uri_file}", file=sys.stderr)
         return 1
@@ -61,6 +85,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         ids_filter=_split_csv(args.ids),
         tensor_filter=_split_csv(args.tensors),
         chunk_size_0=args.chunk_size_0,
+        ids_by_uri=ids_by_uri or None,
+        force=args.force,
     )
     return 0
 

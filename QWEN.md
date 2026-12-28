@@ -2,72 +2,54 @@
 
 ## Project overview
 
-Minimal Python API for reading a single IMAS signal from an HDF5 IDS file, referenced
-through a run directory's `master.h5`. The intended surface is one function, `read()`
-in `reader.py`, which resolves the external link for an IDS, reads the signal's real
-shape from its `&data_SHAPE` dataset, and returns only the valid slice of `&data`
-(stripping HDF5 padding). It is a fast-access layer for plotting / quick inspection —
-not a full IMAS HLI replacement.
+Serializes a list of IMAS HDF5 URIs (`imas:hdf5?path=.../run/0`, `master.h5` +
+external links to IDS files) into a single Blosc/LZ4 Zarr store in CSR format, then
+serves fast AoS reads from it. Implemented in `imas_zarr_cache.py` (`serialize_uris_to_zarr`,
+`FastImasZarrReader`, `resolve_ids_name`), exposed via the `imas-zarr-serialize` CLI
+(`cli.py`) and validated against the real WEST shot 54924 (42 IDS, 1922 datasets).
 
-**Dependencies:** Python 3, `h5py`, `numpy`. Tests use `pytest`.
+**Dependencies:** Python 3, `h5py`, `numpy<2`, `zarr>=2.18,<3`, `numcodecs`
+(zarr 2.x API only; numpy<2 keeps the node's pandas/scipy working). Tests use `pytest`.
 
-## Current state (verify before assuming)
+## Scenario (primary use case)
 
-As of the first commit (`1e809f6`, 2026-12-18), **only `README.md` is tracked**.
-`reader.py` and `tests/` are described in the README but do not exist yet — do not
-assume an implementation, file layout, or passing test suite. The real-data example
-under `/Imas_public/public/imasdb/west/3/54924/` is not present on this host; synthetic
-HDF5 fixtures are the only runnable test input here.
-
-## API (spec, from README.md)
+1. **Pre-serialize** once: `serialize_uris_to_zarr(uris, zarr_root_path, ids_by_uri={...})`
+   or `imas-z-zarr-serialize uris.txt` (one URI per line, optional `| ids1,ids2`
+   per-line filter; `--ids` is the global default, `--force` reserializes).
+   Idempotent: an URI already present with the same IDS filter is skipped
+   (`[SKIP]`); a different filter (or `--force`) deletes and reserializes the
+   shot group. The effective filter is stored in `shot_group.attrs["ids_filter"]`.
+2. **Read** by tensor name, IDS base name and occurrence:
 
 ```python
-from reader import read
-
-data = read(uri, IDS_name, signal_name, AOS_indices)
+reader.read(uri, "magnetics", "flux_loop[]&flux&data", flux_loop=4)
+reader.read(uri, "magnetics", "flux_loop[]&flux&data", occurrence=1, flux_loop=4)  # magnetics_1
+reader.read(uri, "calorimetry", "group[]&component[]&power&data", group=2)        # all components of group[2]
 ```
 
-| Argument | Type | Description |
-|---|---|---|
-| `uri` | `str` | `imas:hdf5?path=/path/to/run/0` — opens `{path}/master.h5`, then follows the external link to the IDS file. |
-| `IDS_name` | `str` | IDS name, matching the external link in `master.h5` (e.g. `calorimetry`, `magnetics`, `ece`). |
-| `signal_name` | `str` | Full signal path; AOS levels separated by `&` and suffixed `[]` (e.g. `group[]&component[]&power`, `bpol_probe[]&field`). |
-| `AOS_indices` | `list[int]` | One index per `[]` level in `signal_name` (e.g. `[0, 0]`, `[0]`). |
-
-**Return:** `numpy.ndarray` with only the valid slice.
-
-- Real shape is read from `{IDS_name}/{signal_name}&data_SHAPE` at `AOS_indices`,
-  then the array is extracted from `{IDS_name}/{signal_name}&data`.
-- Empty signal (any `data_SHAPE` dimension `<= 0`): return an empty array of the
-  indicated shape and log an `INFO` message.
-
-**Errors**
-
-- `ValueError` — invalid URI, missing `path` parameter, invalid IDS/signal name,
-  negative indices, or AOS index count inconsistent with the number of `[]` levels.
-- `FileNotFoundError` — `master.h5` not found.
-- `KeyError` — IDS absent from `master.h5`, or `data_SHAPE` dataset missing.
-- `IndexError` — AOS index out of bounds w.r.t. the corresponding level's `AOS_SHAPE` dataset.
+`occurrence=0` → base IDS name, `occurrence=N` → `<base>_<N>` (via `resolve_ids_name`,
+which also strips an existing `_N` suffix from `ids_name`). Omitting an AoS kwarg
+concatenates all leaves under the given prefix. Text datasets (`dtype=object`) are
+skipped at serialization.
 
 ## Building and running
 
-No build step. The module is a plain importable `reader.py` (no package, no
-`pyproject.toml`/`setup.py` yet — add one only when the project grows beyond a
-single module).
-
 ```bash
-python -m pytest tests -v   # README-specified test command
+pip install -e .
+python scripts/inspect_master.py           # 42 IDS / 1922 datasets + representative tensors
+PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest tests -v   # 32 tests on the real shot
+python benchmarks/bench_real_shot.py       # serialization + 100 random reads + disk usage
+imas-zarr-serialize uris.txt --ids magnetics,calorimetry
 ```
 
-Tests cover both real IMAS data (skipped when the file is absent) and synthetic
-HDF5 files. On hosts without `/Imas_public`, only the synthetic tests can run.
+`PYTEST_DISABLE_PLUGIN_AUTOLOAD=1` is required on this node: `pytest-qt` is
+installed without Qt and breaks collection before `pytest.ini` is loaded.
 
 ## Development conventions
 
-- Single-purpose module: keep `reader.py` free of unrelated functionality; the API
-  surface is one function until a second use case appears.
-- Preserve the documented error taxonomy above — callers may distinguish
-  `ValueError`/`FileNotFoundError`/`KeyError`/`IndexError` deliberately.
-- When implementing, validate at the boundary (URI parsing, name/index shape) and
-  fail before opening files where possible.
-- README is in French; keep its tables/contract in sync with any API change.
+- Preserve the error taxonomy: `ValueError` (bad URI, unknown AoS kwarg, negative
+  occurrence, `/` in tensor name), `KeyError` (tensor not serialized), `IndexError`
+  (AoS index out of bounds). Do not silently default unknown inputs.
+- `h5py` `File.visititems()` does not descend into external links — iterate per
+  IDS group. Scalar 0-dim datasets need `[()]`, not `[:]`.
+- README/QWEN.md are French; keep tables/contract in sync with API changes.

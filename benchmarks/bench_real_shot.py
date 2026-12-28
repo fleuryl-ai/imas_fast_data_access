@@ -133,8 +133,9 @@ def main() -> int:
         reader = FastImasZarrReader(str(zarr_path))
         times_zarr: List[float] = []
         for key, indices in queries:
+            ids_name, name = key.split("/", 1)
             t0 = time.perf_counter()
-            reader.read(args.uri, key, **indices)
+            reader.read(args.uri, ids_name, name, **indices)
             times_zarr.append((time.perf_counter() - t0) * 1000)
 
     # 3. Espace disque

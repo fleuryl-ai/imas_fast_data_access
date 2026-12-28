@@ -185,12 +185,28 @@ def _convert_dataset_to_zarr_csr(
     target_group.create_dataset("values", data=values, chunks=chunks, compressor=compressor)
 
 
+def resolve_ids_name(ids_name: str, occurrence: int = 0) -> str:
+    """
+    Traduit (nom de base, occurrence) en nom de groupe IDS du master.h5.
+
+    Ex: ('magnetics', 0) -> 'magnetics', ('magnetics', 1) -> 'magnetics_1'.
+    Un suffixe '_N' présent dans ids_name est ignoré : l'occurrence fait foi.
+    """
+    if occurrence < 0:
+        raise ValueError(f"Occurrence négative : {occurrence}")
+    parts = ids_name.rsplit("_", 1)
+    base = parts[0] if len(parts) == 2 and parts[1].isdigit() else ids_name
+    return base if occurrence == 0 else f"{base}_{occurrence}"
+
+
 def serialize_uris_to_zarr(
     uris: List[str],
     zarr_root_path: str,
     ids_filter: Optional[List[str]] = None,
     tensor_filter: Optional[List[str]] = None,
     chunk_size_0: int = 8192,
+    ids_by_uri: Optional[Dict[str, Optional[List[str]]]] = None,
+    force: bool = False,
 ) -> Dict[str, str]:
     """
     Parcourt une liste d'URIs IMAS HDF5 (master.h5 + liens externes relatifs),
@@ -199,8 +215,15 @@ def serialize_uris_to_zarr(
     Args:
         uris: Liste d'URIs du type 'imas:hdf5?path=/chemin/vers/master'
         zarr_root_path: Dossier de sortie du store Zarr (ex: '/scratch/imas_cache.zarr')
-        ids_filter: Optionnel, liste des groupes IDS à sérialiser (ex: ['magnetics', 'camera_visible'])
+        ids_filter: Optionnel, liste des groupes IDS à sérialiser pour toutes les URIs
+            (ex: ['magnetics', 'camera_visible']). Ignoré pour une URI présente dans
+            ids_by_uri.
         tensor_filter: Optionnel, liste exacte des tenseurs à sérialiser (ex: ['magnetics/flux_loop[]&flux&data'])
+        ids_by_uri: Optionnel, filtre par URI : {uri: ['magnetics', ...]} ou
+            {uri: None} pour tout sérialiser. Prend le pas sur ids_filter.
+        force: Si False (défaut), une URI déjà sérialisée dans le store avec le
+            même filtre d'IDS est ignorée (sérialisation préalable idempotente).
+            Passer True pour (re)sérialiser.
     """
     compressor = Blosc(cname="lz4", clevel=5, shuffle=Blosc.BITSHUFFLE)
     root = zarr.open_group(zarr_root_path, mode="a")
@@ -213,9 +236,24 @@ def serialize_uris_to_zarr(
             print(f"[WARN] Fichier introuvable, ignoré : {master_file}")
             continue
 
+        effective_ids_filter = ids_by_uri.get(uri, ids_filter) if ids_by_uri is not None else ids_filter
+
         store_key = uri_to_store_key(uri)
+        if store_key in root and not force:
+            existing = root[store_key].attrs.get("ids_filter", None)
+            if existing == effective_ids_filter:
+                print(f"[SKIP] {uri} déjà sérialisée dans {zarr_root_path} (même filtre d'IDS)")
+                uri_map[uri] = store_key
+                continue
+            print(f"[WARN] {uri} déjà sérialisée avec un filtre différent ({existing}) : ré-sérialisation")
+        if store_key in root:
+            # Supprime l'ancien groupe : évite des tenseurs résiduels d'un filtre
+            # précédent plus large, que create_group(overwrite=True) ne nettoie pas.
+            del root[store_key]
+
         shot_group = root.require_group(store_key)
         shot_group.attrs["uri"] = uri
+        shot_group.attrs["ids_filter"] = effective_ids_filter
         uri_map[uri] = store_key
 
         print(f"[SERIALIZE] {uri} -> {zarr_root_path}/{store_key}")
@@ -237,7 +275,7 @@ def serialize_uris_to_zarr(
                 # Ignorer les datasets auxiliaires IMAS
                 if rel_name.endswith("_AOS_SHAPE") or rel_name.endswith("_SHAPE"):
                     return
-                if ids_filter is not None and ids_name not in ids_filter:
+                if effective_ids_filter is not None and ids_name not in effective_ids_filter:
                     return
                 name = f"{ids_name}/{rel_name}"
                 if tensor_filter is not None and name not in tensor_filter:
@@ -279,15 +317,15 @@ class FastImasZarrReader:
         self.root = zarr.open_group(zarr_root_path, mode="r")
         self._group_cache: Dict[Tuple[str, str], Tuple[zarr.Array, List[str], List[np.ndarray]]] = {}
 
-    def _load_tensor_meta(self, uri: str, name: str):
-        key = (uri, name)
+    def _load_tensor_meta(self, uri: str, data_key: str):
+        key = (uri, data_key)
         if key not in self._group_cache:
             store_key = uri_to_store_key(uri)
-            safe_name = name.replace("&", "__")
+            safe_name = data_key.replace("&", "__")
             group_path = f"{store_key}/{safe_name}"
 
             if group_path not in self.root:
-                raise KeyError(f"Tenseur '{name}' introuvable pour l'URI '{uri}' (clé: {group_path})")
+                raise KeyError(f"Tenseur '{data_key}' introuvable pour l'URI '{uri}' (clé: {group_path})")
 
             grp = self.root[group_path]
             aos_names = list(grp.attrs["aos_names"])
@@ -297,16 +335,26 @@ class FastImasZarrReader:
 
         return self._group_cache[key]
 
-    def read(self, uri: str, name: str, **aos_indices) -> np.ndarray:
+    def read(self, uri: str, ids_name: str, name: str, occurrence: int = 0, **aos_indices) -> np.ndarray:
         """
         Lit instantanément un tenseur (ou une tranche d'AoS) depuis le store Zarr.
 
+        L'utilisateur fournit le nom de base de l'IDS, le nom du tenseur
+        (chemin complet sous l'IDS, sans préfixe) et l'occurrence de l'IDS :
+        occurrence=0 -> 'magnetics', occurrence=1 -> 'magnetics_1', etc.
+
         Exemples :
-            reader.read(uri, "magnetics/flux_loop[]&flux&data", flux_loop=4)
-            reader.read(uri, "ids/a[]&b[]&f", a=2, b=1)
-            reader.read(uri, "ids/a[]&b[]&f", a=2)  # Tous les f de a[2]
+            reader.read(uri, "magnetics", "flux_loop[]&flux&data", flux_loop=4)
+            reader.read(uri, "magnetics", "flux_loop[]&flux&data", occurrence=1, flux_loop=4)
+            reader.read(uri, "calorimetry", "group[]&component[]&power&data", group=2, component=1)
+            reader.read(uri, "calorimetry", "group[]&component[]&power&data", group=2)  # Tous les f de group[2]
         """
-        values, aos_names, offsets = self._load_tensor_meta(uri, name)
+        if "/" in name:
+            raise ValueError(
+                f"Le nom de tenseur ne doit pas contenir de '/' (le nom de l'IDS est passé séparément) : {name}"
+            )
+        data_key = f"{resolve_ids_name(ids_name, occurrence)}/{name}"
+        values, aos_names, offsets = self._load_tensor_meta(uri, data_key)
 
         if not aos_names:
             return values[:]
@@ -314,7 +362,7 @@ class FastImasZarrReader:
         unknown = set(aos_indices) - set(aos_names)
         if unknown:
             raise ValueError(
-                f"Paramètres AoS inconnus {sorted(unknown)} pour '{name}' (attendus : {aos_names})"
+                f"Paramètres AoS inconnus {sorted(unknown)} pour '{data_key}' (attendus : {aos_names})"
             )
 
         start, end = 0, len(offsets[0]) - 1
@@ -325,7 +373,7 @@ class FastImasZarrReader:
                 idx = aos_indices[aos_name]
                 if idx < 0 or idx >= (end - start):
                     raise IndexError(
-                        f"Indice {aos_name}={idx} hors limites pour '{name}' (taille : {end - start})"
+                        f"Indice {aos_name}={idx} hors limites pour '{data_key}' (taille : {end - start})"
                     )
                 global_idx = start + idx
                 start, end = int(off[global_idx]), int(off[global_idx + 1])
@@ -354,5 +402,5 @@ if __name__ == "__main__":
 
     # 2. Relecture ultra-rapide
     reader = FastImasZarrReader(zarr_store)
-    flux_4 = reader.read(uris[0], "magnetics/flux_loop[]&flux&data", flux_loop=4)
+    flux_4 = reader.read(uris[0], "magnetics", "flux_loop[]&flux&data", flux_loop=4)
     print("Forme du signal flux_loop[4].flux&data :", flux_4.shape)

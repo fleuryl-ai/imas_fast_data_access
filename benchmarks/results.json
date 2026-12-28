@@ -5,12 +5,12 @@
     "calorimetry",
     "core_profiles"
   ],
-  "serialize_s": 1.357,
+  "serialize_s": 1.326,
   "n_reads": 100,
-  "h5py_mean_ms": 5.638,
-  "zarr_mean_ms": 0.2687,
-  "speedup": 20.98,
+  "h5py_mean_ms": 5.626,
+  "zarr_mean_ms": 0.3243,
+  "speedup": 17.35,
   "hdf5_bytes": 32324213,
-  "zarr_bytes": 34379966,
+  "zarr_bytes": 34380061,
   "compression_ratio": 0.94
 }

@@ -1,0 +1,358 @@
+import hashlib
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+from urllib.parse import parse_qs, urlparse
+
+import h5py
+import numpy as np
+import zarr
+from numcodecs import Blosc
+
+
+# =====================================================================
+# UTILITAIRES : URI & TOKENIZATION
+# =====================================================================
+
+def parse_imas_hdf5_uri(uri: str) -> Path:
+    """
+    Extrait le chemin vers le dossier contenant master.h5 depuis une URI IMAS.
+    Ex: 'imas:hdf5?path=/chemin/vers/master' -> Path('/chemin/vers/master')
+    """
+    parsed = urlparse(uri)
+    if parsed.scheme != "imas" or parsed.path != "hdf5":
+        raise ValueError(f"URI IMAS HDF5 non supportée : {uri}")
+    qs = parse_qs(parsed.query)
+    if "path" not in qs or not qs["path"]:
+        raise ValueError(f"Paramètre 'path' manquant dans l'URI : {uri}")
+    return Path(qs["path"][0])
+
+
+def uri_to_store_key(uri: str) -> str:
+    """
+    Convertit une URI en un identifiant de groupe Zarr sûr et déterministe.
+    Ex: /data/west/57000/1 -> west_57000_1_<hash_court>
+    """
+    path = parse_imas_hdf5_uri(uri).resolve()
+    short_hash = hashlib.sha1(str(path).encode("utf-8")).hexdigest()[:8]
+    tail = "_".join(path.parts[-3:]) if len(path.parts) >= 3 else path.name
+    return f"{tail}_{short_hash}".replace(" ", "_")
+
+
+def parse_tensor_name(data_key: str) -> Tuple[str, List[str], str]:
+    """
+    Découpe 'magnetics/flux_loop[]&flux&data' en ('magnetics', ['flux_loop[]'], 'flux&data' -> 'data')
+    Les tokens conservent leur suffixe '[]' brut ; la détection des vrais AoS
+    renvoie des noms nettoyés (sans '[]').
+    """
+    if "/" in data_key:
+        ids_name, path = data_key.split("/", 1)
+    else:
+        ids_name, path = "", data_key
+    tokens = path.split("&")
+    return ids_name, tokens[:-1], tokens[-1]
+
+
+def detect_true_aos_names(hf: h5py.File, ids_name: str, candidate_tokens: List[str]) -> Tuple[List[str], List[str]]:
+    """
+    Filtre les tokens pour ne garder que les VRAIS AoS (ceux qui ont un *_AOS_SHAPE),
+    en ignorant les sous-structures statiques IMAS (ex: 'grid' dans 'profiles_1d&grid&rho').
+
+    Les noms renvoyés sont nettoyés du suffixe '[]' : ce sont eux qui servent de
+    clés 'offsets_*' et de noms de paramètres dans FastImasZarrReader.read().
+    """
+    aos_names: List[str] = []
+    aos_shape_keys: List[str] = []
+    prefix = f"{ids_name}/" if ids_name else ""
+
+    for i, name in enumerate(candidate_tokens):
+        shape_key = f"{prefix}{'&'.join(candidate_tokens[: i + 1])}&AOS_SHAPE"
+        if shape_key in hf:
+            aos_names.append(name[:-2] if name.endswith("[]") else name)
+            aos_shape_keys.append(shape_key)
+
+    return aos_names, aos_shape_keys
+
+
+# =====================================================================
+# 1. SÉRIALISATION : HDF5/IMAS (master.h5 + liens externes) -> ZARR CSR
+# =====================================================================
+
+def _convert_dataset_to_zarr_csr(
+    hf: h5py.File,
+    data_key: str,
+    target_group: zarr.Group,
+    compressor,
+    chunk_size_0: int = 8192,
+) -> None:
+    """Convertit un dataset HDF5 IMAS (0 à N AoS imbriqués) en groupe Zarr CSR."""
+    ids_name, candidate_tokens, field = parse_tensor_name(data_key)
+    aos_names, aos_shape_keys = detect_true_aos_names(hf, ids_name, candidate_tokens)
+
+    # h5py interdit le slicing '[]' sur les datasets scalaires 0-dim.
+    raw_data = hf[data_key][()] if hf[data_key].ndim == 0 else hf[data_key][:]
+    aos_shapes = [np.asarray(hf[k][:], dtype=np.int64) for k in aos_shape_keys]
+
+    f_shape_key = f"{data_key}_SHAPE"
+    f_shape = np.asarray(hf[f_shape_key][:], dtype=np.int64) if f_shape_key in hf else None
+
+    n_levels = len(aos_names)
+    # children_counts[L] : nombre d'enfants (éléments du niveau L+1, ou longueurs
+    # de feuilles pour le dernier niveau) par élément du niveau L, ordre row-major.
+    children_counts: List[List[int]] = [[] for _ in range(n_levels)]
+    valid_slices: List[np.ndarray] = []
+
+    def walk(level: int, index_prefix: Tuple[int, ...]) -> None:
+        if level == n_levels:
+            if f_shape is not None:
+                dims = tuple(int(x) for x in np.ravel(f_shape[index_prefix]))
+                if any(d <= 0 for d in dims):
+                    return
+                sl = raw_data[index_prefix + tuple(slice(0, d) for d in dims)]
+                children_counts[-1].append(sl.shape[0])
+            else:
+                # 1 tenseur fixe par feuille (slicing de toutes les dimensions restantes)
+                n_leaf_dims = raw_data.ndim - n_levels
+                if n_leaf_dims == 0:
+                    sl = np.array(raw_data[index_prefix], copy=True)
+                    children_counts[-1].append(1)
+                else:
+                    sl = raw_data[index_prefix + (slice(None),) * n_leaf_dims]
+                    children_counts[-1].append(sl.shape[0])
+            valid_slices.append(sl)
+            return
+
+        if level == 0:
+            arr0 = aos_shapes[0]
+            count = int(arr0.ravel()[0]) if arr0.size == 1 else len(arr0)
+        else:
+            count = int(np.asarray(aos_shapes[level][index_prefix]).ravel()[0])
+            # Ce compte appartient au niveau parent (level-1).
+            children_counts[level - 1].append(count)
+
+        for idx in range(count):
+            walk(level + 1, index_prefix + (idx,))
+
+    if n_levels == 0:
+        if raw_data.ndim == 0:
+            # Dataset scalaire 0-dim (ex: ids_properties&homogeneous_time).
+            values = np.asarray(raw_data).reshape((1,)).copy()
+        elif f_shape is not None:
+            dims = tuple(int(x) for x in np.ravel(f_shape))
+            if any(d <= 0 for d in dims):
+                values = np.empty(dims, dtype=raw_data.dtype)
+            else:
+                values = np.ascontiguousarray(raw_data[tuple(slice(0, d) for d in dims)])
+        else:
+            values = np.ascontiguousarray(raw_data)
+        offsets_dict: Dict[str, np.ndarray] = {}
+    else:
+        walk(0, ())
+        if valid_slices:
+            if valid_slices[0].ndim == 0:
+                # Feuille scalaire : une valeur par élément d'AoS.
+                values = np.ascontiguousarray(np.stack(valid_slices, axis=0))
+            else:
+                values = np.ascontiguousarray(np.concatenate(valid_slices, axis=0))
+        else:
+            trailing = raw_data.shape[n_levels:]
+            values = np.empty((0,) + trailing, dtype=raw_data.dtype)
+
+        offsets_dict = {}
+        for level, name in enumerate(aos_names):
+            arr = np.asarray(children_counts[level], dtype=np.int64)
+            off = np.zeros(len(arr) + 1, dtype=np.int64)
+            off[1:] = np.cumsum(arr)
+            offsets_dict[name] = off
+
+    # Écriture Zarr
+    target_group.attrs["data_key"] = data_key
+    target_group.attrs["aos_names"] = aos_names
+    target_group.attrs["field"] = field
+    target_group.attrs["has_var_leaf"] = f_shape is not None
+
+    for name, off in offsets_dict.items():
+        target_group.create_dataset(
+            f"offsets_{name}",
+            data=off,
+            chunks=(max(1, len(off)),),
+            compressor=compressor,
+        )
+
+    if values.ndim == 0:
+        values = values.reshape((1,))
+    c0 = min(chunk_size_0, max(1, values.shape[0]))
+    chunks = (c0,) + values.shape[1:] if values.ndim > 0 else ()
+    target_group.create_dataset("values", data=values, chunks=chunks, compressor=compressor)
+
+
+def serialize_uris_to_zarr(
+    uris: List[str],
+    zarr_root_path: str,
+    ids_filter: Optional[List[str]] = None,
+    tensor_filter: Optional[List[str]] = None,
+    chunk_size_0: int = 8192,
+) -> Dict[str, str]:
+    """
+    Parcourt une liste d'URIs IMAS HDF5 (master.h5 + liens externes relatifs),
+    et sérialise leurs tenseurs dans un store Zarr unique au format CSR.
+
+    Args:
+        uris: Liste d'URIs du type 'imas:hdf5?path=/chemin/vers/master'
+        zarr_root_path: Dossier de sortie du store Zarr (ex: '/scratch/imas_cache.zarr')
+        ids_filter: Optionnel, liste des groupes IDS à sérialiser (ex: ['magnetics', 'camera_visible'])
+        tensor_filter: Optionnel, liste exacte des tenseurs à sérialiser (ex: ['magnetics/flux_loop[]&flux&data'])
+    """
+    compressor = Blosc(cname="lz4", clevel=5, shuffle=Blosc.BITSHUFFLE)
+    root = zarr.open_group(zarr_root_path, mode="a")
+    uri_map: Dict[str, str] = {}
+
+    for uri in uris:
+        master_dir = parse_imas_hdf5_uri(uri)
+        master_file = master_dir / "master.h5"
+        if not master_file.exists():
+            print(f"[WARN] Fichier introuvable, ignoré : {master_file}")
+            continue
+
+        store_key = uri_to_store_key(uri)
+        shot_group = root.require_group(store_key)
+        shot_group.attrs["uri"] = uri
+        uri_map[uri] = store_key
+
+        print(f"[SERIALIZE] {uri} -> {zarr_root_path}/{store_key}")
+
+        # h5py suit automatiquement les liens externes relatifs depuis master.h5,
+        # mais File.visititems() ne descend PAS dans ces liens : on parcourt donc
+        # chaque groupe IDS séparément.
+        n_serialized = 0
+        n_skipped_text = 0
+        with h5py.File(master_file, "r") as hf:
+            def _visit(rel_name: str, obj, ids_name: str) -> None:
+                nonlocal n_serialized, n_skipped_text
+                if not isinstance(obj, h5py.Dataset):
+                    return
+                # Datasets texte (name, identifier, ...) : non stockables par Zarr/Blosc.
+                if obj.dtype.kind in ("O", "S", "U"):
+                    n_skipped_text += 1
+                    return
+                # Ignorer les datasets auxiliaires IMAS
+                if rel_name.endswith("_AOS_SHAPE") or rel_name.endswith("_SHAPE"):
+                    return
+                if ids_filter is not None and ids_name not in ids_filter:
+                    return
+                name = f"{ids_name}/{rel_name}"
+                if tensor_filter is not None and name not in tensor_filter:
+                    return
+
+                # Chemin Zarr : on remplace '&' par '/' pour un nommage propre et sans ambiguïté
+                safe_name = name.replace("&", "__")
+                t_group = shot_group.create_group(safe_name, overwrite=True)
+                _convert_dataset_to_zarr_csr(hf, name, t_group, compressor, chunk_size_0)
+                n_serialized += 1
+
+            for ids_name in hf.keys():
+                try:
+                    grp = hf[ids_name]
+                except Exception:
+                    continue
+                if not isinstance(grp, h5py.Group):
+                    continue
+                grp.visititems(lambda rel, obj, _ids=ids_name: _visit(rel, obj, _ids))
+
+        print(f"[SERIALIZE] {store_key}: {n_serialized} tenseurs, {n_skipped_text} datasets texte ignorés")
+
+    root.attrs["uri_map"] = uri_map
+    print(f"[DONE] {len(uri_map)}/{len(uris)} URIs sérialisées dans {zarr_root_path}")
+    return uri_map
+
+
+# =====================================================================
+# 2. API DE LECTURE HAUTE PERFORMANCE
+# =====================================================================
+
+class FastImasZarrReader:
+    """
+    Lecteur haute performance pour le cache Zarr CSR créé par serialize_uris_to_zarr.
+    Met en cache les handles Zarr et les tableaux offsets_* en RAM pour un accès O(1).
+    """
+
+    def __init__(self, zarr_root_path: str):
+        self.root = zarr.open_group(zarr_root_path, mode="r")
+        self._group_cache: Dict[Tuple[str, str], Tuple[zarr.Array, List[str], List[np.ndarray]]] = {}
+
+    def _load_tensor_meta(self, uri: str, name: str):
+        key = (uri, name)
+        if key not in self._group_cache:
+            store_key = uri_to_store_key(uri)
+            safe_name = name.replace("&", "__")
+            group_path = f"{store_key}/{safe_name}"
+
+            if group_path not in self.root:
+                raise KeyError(f"Tenseur '{name}' introuvable pour l'URI '{uri}' (clé: {group_path})")
+
+            grp = self.root[group_path]
+            aos_names = list(grp.attrs["aos_names"])
+            values = grp["values"]
+            offsets = [grp[f"offsets_{n}"][:] for n in aos_names]
+            self._group_cache[key] = (values, aos_names, offsets)
+
+        return self._group_cache[key]
+
+    def read(self, uri: str, name: str, **aos_indices) -> np.ndarray:
+        """
+        Lit instantanément un tenseur (ou une tranche d'AoS) depuis le store Zarr.
+
+        Exemples :
+            reader.read(uri, "magnetics/flux_loop[]&flux&data", flux_loop=4)
+            reader.read(uri, "ids/a[]&b[]&f", a=2, b=1)
+            reader.read(uri, "ids/a[]&b[]&f", a=2)  # Tous les f de a[2]
+        """
+        values, aos_names, offsets = self._load_tensor_meta(uri, name)
+
+        if not aos_names:
+            return values[:]
+
+        unknown = set(aos_indices) - set(aos_names)
+        if unknown:
+            raise ValueError(
+                f"Paramètres AoS inconnus {sorted(unknown)} pour '{name}' (attendus : {aos_names})"
+            )
+
+        start, end = 0, len(offsets[0]) - 1
+
+        for level, aos_name in enumerate(aos_names):
+            off = offsets[level]
+            if aos_name in aos_indices:
+                idx = aos_indices[aos_name]
+                if idx < 0 or idx >= (end - start):
+                    raise IndexError(
+                        f"Indice {aos_name}={idx} hors limites pour '{name}' (taille : {end - start})"
+                    )
+                global_idx = start + idx
+                start, end = int(off[global_idx]), int(off[global_idx + 1])
+            else:
+                start, end = int(off[start]), int(off[end])
+
+        return values[start:end]
+
+
+# =====================================================================
+# EXEMPLE D'UTILISATION
+# =====================================================================
+if __name__ == "__main__":
+    uris = [
+        "imas:hdf5?path=/data/west/57000/1",
+        "imas:hdf5?path=/data/west/57001/1",
+    ]
+    zarr_store = "/tmp/imas_cache.zarr"
+
+    # 1. Sérialisation (une seule fois)
+    serialize_uris_to_zarr(
+        uris=uris,
+        zarr_root_path=zarr_store,
+        ids_filter=["magnetics"],  # Optionnel : tout prendre si None
+    )
+
+    # 2. Relecture ultra-rapide
+    reader = FastImasZarrReader(zarr_store)
+    flux_4 = reader.read(uris[0], "magnetics/flux_loop[]&flux&data", flux_loop=4)
+    print("Forme du signal flux_loop[4].flux&data :", flux_4.shape)

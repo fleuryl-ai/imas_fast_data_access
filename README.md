@@ -1,69 +1,163 @@
-# Fast Data Access — lecture de signaux IMAS HDF5
+# Fast Data Access — IMAS HDF5 → Zarr CSR
 
-Ce dépôt fournit une API minimale pour lire un signal IMAS contenu dans un fichier HDF5 d'IDS, référencé par un fichier `master.h5`.
+Ce dépôt convertit une liste d'URIs IMAS HDF5 (dossier contenant `master.h5` et
+des liens externes relatifs vers des fichiers IDS HDF5) en un **store Zarr unique
+au format CSR** (Compressed Sparse Row), compressé **Blosc/LZ4**, puis expose une
+lecture haute performance de tenseurs individuels, sans le padding des fichiers
+HDF5.
 
-## Prérequis
+Le scénario visé : **sérialiser une fois, en amont**, puis lire des tenseurs par
+nom de tenseur, nom d'IDS et occurrence — sans rouvrir les fichiers HDF5.
 
-- Python 3
-- `h5py`
-- `numpy`
+## Installation
 
-## API
-
-Le module `reader.py` expose une fonction :
-
-```python
-from reader import read
-
-data = read(uri, IDS_name, signal_name, AOS_indices)
+```bash
+pip install -e .
 ```
 
-### Arguments
+Dépendances : Python ≥ 3.9, `h5py`, `numpy<2`, `zarr>=2.18,<3`, `numcodecs`.
+(`zarr<3` : le module utilise l'API zarr 2.x ; `numpy<2` : évite de casser
+pandas/scipy déjà installés sur le node.)
+
+## Étape 1 — Sérialiser les URIs (une fois, en amont)
+
+### Via Python
+
+```python
+from imas_zarr_cache import serialize_uris_to_zarr
+
+uri = "imas:hdf5?path=/afs/eufus.eu/user/g/g2lfleur/public/imasdb/west/3/54924/0"
+
+serialize_uris_to_zarr(
+    uris=[uri],
+    zarr_root_path="/tmp/test_imas_cache.zarr",
+    ids_filter=["magnetics", "calorimetry", "core_profiles"],  # optionnel : tout si None
+)
+```
+
+Arguments :
 
 | Argument | Type | Description |
 |---|---|---|
-| `uri` | `str` | URI IMAS pointant vers le répertoire contenant `master.h5`, de la forme `imas:hdf5?path=/chemin/vers/run/0`. La fonction ouvre `{path}/master.h5` puis suit les liens externes vers le fichier de l'IDS. |
-| `IDS_name` | `str` | Nom de l'IDS, correspondant au lien externe défini dans `master.h5` (ex. `calorimetry`, `magnetics`, `ece`). |
-| `signal_name` | `str` | Chemin complet du signal dans l'IDS, avec les niveaux de tableaux de structures (AOS) séparés par `&` et suffixés par `[]` (ex. `group[]&component[]&power`, `bpol_probe[]&field`). |
-| `AOS_indices` | `list[int]` | Indices des tableaux de structure, un par niveau `[]` présent dans `signal_name`. Ex. `[0, 0]` pour `group[]&component[]&power`; `[0]` pour `bpol_probe[]&field`. |
+| `uris` | `list[str]` | URIs IMAS de la forme `imas:hdf5?path=/chemin/vers/run/0` (dossier contenant `master.h5`). |
+| `zarr_root_path` | `str` | Dossier de sortie du store Zarr. |
+| `ids_filter` | `list[str]` \| `None` | IDS à sérialiser pour **toutes** les URIs (ex. `["magnetics", "calorimetry"]`). `None` = tous les IDS. |
+| `tensor_filter` | `list[str]` \| `None` | Tenseurs exacts à sérialiser (ex. `["magnetics/flux_loop[]&flux&data"]`). |
+| `ids_by_uri` | `dict[str, list[str] \| None]` | Filtre **par URI** : `{uri: ["magnetics", ...]}` ou `{uri: None}` pour tout sérialiser. Prend le pas sur `ids_filter`. Utile pour alléger le stockage quand certaines URIs n'ont besoin que de quelques IDS. |
+| `force` | `bool` | `False` par défaut : la sérialisation est **idempotente** — une URI déjà présente avec le même filtre est ignorée (`[SKIP]`). `True` pour (re)sérialiser. |
+| `chunk_size_0` | `int` | Taille du chunk sur l'axe 0 des tableaux `values` (défaut : 8192). |
 
-### Retour
+La fonction retourne `uri_map` : `{uri: clé_de_groupe_Zarr}`. Un `master.h5`
+introuvable est ignoré avec un avertissement `[WARN]`. Les datasets texte
+(`dtype=object`, ex. `name`, `identifier`) ne sont pas stockés.
 
-La fonction retourne un `numpy.ndarray` contenant uniquement la tranche valide du signal demandé, sans le padding éventuel du fichier HDF5.
+### Via la CLI
 
-- La forme réelle du signal est lue dans le dataset `{IDS_name}/{signal_name}&data_SHAPE` à l'emplacement `AOS_indices`, puis le tableau est extrait de `{IDS_name}/{signal_name}&data`.
-- Si le signal est vide (au moins une dimension de `data_SHAPE` est `<= 0`), la fonction retourne un tableau vide de la forme indiquée par `data_SHAPE` et journalise un message `INFO`.
+Le point d'entrée `imas-zarr-serialize` lit un fichier texte d'URIs (une par
+ligne, `#` = commentaire), avec un filtre d'IDS optionnel par ligne séparé par
+`|` :
 
-### Erreurs
+```bash
+# uris.txt
+# Choc 54924 : on ne veut que magnetics et calorimetry
+imas:hdf5?path=/afs/eufus.eu/user/g/g2lfleur/public/imasdb/west/3/54924/0 | magnetics,calorimetry
+# Autre run : tout sérialiser
+imas:hdf5?path=/autre/chemin/vers/run/0
 
-- `ValueError` : URI invalide, paramètre `path` manquant, nom d'IDS/signal invalide, indices négatifs ou nombre d'indices AOS incohérent avec le nombre de niveaux `[]`.
-- `FileNotFoundError` : fichier `master.h5` introuvable.
-- `KeyError` : IDS absent de `master.h5` ou dataset `data_SHAPE` introuvable.
-- `IndexError` : indice AOS hors limites par rapport au dataset `AOS_SHAPE` du niveau correspondant.
+imas-zarr-serialize uris.txt --zarr-path /tmp/test_imas_cache.zarr
+imas-zarr-serialize uris.txt --zarr-path /tmp/test_imas_cache.zarr --force   # resérialiser
+```
 
-### Exemple
+Options : `--ids` (défaut global, surpassé par le `|` d'une ligne), `--tensors`,
+`--chunk-size-0`, `--force`.
+
+## Étape 2 — Lire un tenseur
 
 ```python
-from reader import read
+from imas_zarr_cache import FastImasZarrReader
 
-uri = "imas:hdf5?path=/Imas_public/public/imasdb/west/3/54924/0"
+reader = FastImasZarrReader("/tmp/test_imas_cache.zarr")
 
-data = read(
-    uri,
-    IDS_name="calorimetry",
-    signal_name="group[]&component[]&power",
-    AOS_indices=[0, 0],
-)
-
-print(data.shape)  # (1792,)
-print(data)
+data = reader.read(uri, "magnetics", "flux_loop[]&flux&data", flux_loop=4)
+print(data.shape)  # (17344,)
 ```
+
+Signature :
+
+```python
+reader.read(uri, ids_name, name, occurrence=0, **aos_indices)
+```
+
+| Argument | Type | Description |
+|---|---|---|
+| `uri` | `str` | L'URI exacte passée à la sérialisation. |
+| `ids_name` | `str` | Nom **de base** de l'IDS, sans suffixe d'occurrence (ex. `magnetics`, `calorimetry`). |
+| `name` | `str` | Nom du tenseur **sans** le nom de l'IDS, avec les niveaux AoS séparés par `&` et suffixés `[]` (ex. `flux_loop[]&flux&data`, `group[]&component[]&power&data`). Ne doit pas contenir de `/`. |
+| `occurrence` | `int` | Occurrence de l'IDS : `0` → `magnetics`, `1` → `magnetics_1`, `2` → `magnetics_2`… (défaut : 0). |
+| `**aos_indices` | `int` | Un indice par nom d'AoS (sans `[]`) : `flux_loop=4`, `group=2, component=1`. Un AoS omis concatène **toutes** ses feuilles sous le préfixe donné. |
+
+Retour : `numpy.ndarray` contenant uniquement la tranche valide (padding HDF5
+retiré via `*_SHAPE` / `*_AOS_SHAPE`). Les handles Zarr et les tableaux d'offsets
+sont mis en cache en RAM : les lectures répétées d'un même tenseur sont O(1).
+
+Exemples :
+
+```python
+# 1 niveau d'AoS
+reader.read(uri, "magnetics", "flux_loop[]&flux&data", flux_loop=4)
+
+# 2 niveaux d'AoS imbriqués
+reader.read(uri, "calorimetry", "group[]&component[]&power&data", group=2, component=1)
+
+# Niveau partiel : tous les components de group[2]
+reader.read(uri, "calorimetry", "group[]&component[]&power&data", group=2)
+
+# Occurrence : magnetics_1
+reader.read(uri, "magnetics", "b_field_pol_probe[]&voltage&data", occurrence=1, b_field_pol_probe=4)
+
+# Sans AoS
+reader.read(uri, "magnetics", "time")
+```
+
+Sous-structure statique : un token sans `*_AOS_SHAPE` (ex. `grid` dans
+`profiles_1d[]&grid&rho_tor`) n'est pas un AoS — seul `profiles_1d` est indexable.
+
+## Erreurs
+
+- `ValueError` : URI invalide, paramètre `path` manquant, occurrence négative,
+  `/` dans le nom de tenseur, ou paramètre AoS inconnu.
+- `FileNotFoundError` : `master.h5` introuvable (sérialisation).
+- `KeyError` : tenseur introuvable dans le store (non sérialisé, IDS filtré, ou
+  occurrence absente).
+- `IndexError` : indice AoS hors limites (négatif ou ≥ nombre d'éléments du niveau).
+
+## Inspecter un choc
+
+```bash
+python scripts/inspect_master.py --uri "imas:hdf5?path=/.../54924/0"
+```
+
+Liste les IDS et leurs datasets (forme, dtype, présence `*_AOS_SHAPE`/`*_SHAPE`),
+puis identifie automatiquement des tenseurs représentatifs (1 AoS, 2+ AoS, 0 AoS,
+sous-structure statique) ; rapport JSON exporté (défaut : `inspection_result.json`).
 
 ## Tests
 
 ```bash
-python -m pytest tests -v
+PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest tests -v
 ```
 
-Les tests utilisent les données IMAS présentes sous `/Imas_public/public/imasdb/west/3/54924/` (ignorés si le fichier est absent) ainsi que des fichiers HDF5 synthétiques.
-# imas_fast_data_access
+Sur ce node, `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1` est nécessaire : `pytest-qt` est
+installé sans Qt et casse la collecte. Les tests utilisent le choc réel 54924
+(ignorés si absent) et comparent chaque lecture Zarr à une lecture h5py directe
+sans padding. `--keep-zarr` conserve le store créé dans `/tmp/test_imas_cache.zarr`.
+
+## Benchmark
+
+```bash
+python benchmarks/bench_real_shot.py
+```
+
+Sur le choc 54924 (`magnetics`, `calorimetry`, `core_profiles`) : sérialisation
+initiale, temps moyen sur 100 lectures aléatoires d'indices AoS (h5py direct vs
+Zarr CSR) et comparaison d'espace disque. Résultats dans `benchmarks/results.json`.

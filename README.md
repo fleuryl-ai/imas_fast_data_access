@@ -54,7 +54,7 @@ Arguments :
 
 La fonction retourne `uri_map` : `{uri: clé_de_groupe_Zarr}`. Un `master.h5`
 introuvable est ignoré avec un avertissement `[WARN]`. Les datasets texte
-(`dtype=object`, ex. `name`, `identifier`) ne sont pas stockés.
+(`dtype` de kind `O`, `S` ou `U`, ex. `name`, `identifier`) ne sont pas stockés.
 
 ### Via la CLI
 
@@ -163,10 +163,14 @@ reader = FastImasZarrReader("/tmp/test_imas_cache.zarr",
 
 - `ValueError` : URI invalide, paramètre `path` manquant, occurrence négative,
   `/` dans le nom de tenseur, ou paramètre AoS inconnu.
-- `FileNotFoundError` : `master.h5` introuvable (sérialisation).
 - `KeyError` : tenseur introuvable dans le store (non sérialisé, IDS filtré, ou
   occurrence absente).
 - `IndexError` : indice AoS hors limites (négatif ou ≥ nombre d'éléments du niveau).
+
+Un `master.h5` introuvable n'est pas une exception à la sérialisation : l'URI
+est ignorée avec un avertissement `[WARN]` et la suite de la liste est traitée
+normalement. Avec `auto_serialize=True`, une lecture sur une telle URI relance
+donc le `KeyError` d'origine.
 
 ## Inspecter un choc
 
@@ -198,3 +202,9 @@ python benchmarks/bench_real_shot.py
 Sur le choc 54924 (`magnetics`, `calorimetry`, `core_profiles`) : sérialisation
 initiale, temps moyen sur 100 lectures aléatoires d'indices AoS (h5py direct vs
 Zarr CSR) et comparaison d'espace disque. Résultats dans `benchmarks/results.json`.
+
+Dernière mesure (`benchmarks/results.json`) : sérialisation en ~1,4 s, lectures
+en moyenne 5,7 ms en h5py direct contre 0,30 ms en Zarr CSR (~19× plus rapide).
+Espace disque : 32,3 Mo (HDF5) contre 34,4 Mo (Zarr) — les sources sont déjà
+gzip-compressées, le gain Zarr vient de la lecture sans padding, pas de la
+compression.

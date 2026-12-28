@@ -7,7 +7,10 @@ lecture haute performance de tenseurs individuels, sans le padding des fichiers
 HDF5.
 
 Le scénario visé : **sérialiser une fois, en amont**, puis lire des tenseurs par
-nom de tenseur, nom d'IDS et occurrence — sans rouvrir les fichiers HDF5.
+nom de tenseur, nom d'IDS et occurrence — sans rouvrir les fichiers HDF5. En
+option, le cache peut aussi se remplir **à la demande** : la première lecture
+d'un tenseur absent déclenche la sérialisation de son IDS, et la taille totale
+du cache est bornée par éviction LRU par URI.
 
 ## Installation
 
@@ -45,6 +48,8 @@ Arguments :
 | `tensor_filter` | `list[str]` \| `None` | Tenseurs exacts à sérialiser (ex. `["magnetics/flux_loop[]&flux&data"]`). |
 | `ids_by_uri` | `dict[str, list[str] \| None]` | Filtre **par URI** : `{uri: ["magnetics", ...]}` ou `{uri: None}` pour tout sérialiser. Prend le pas sur `ids_filter`. Utile pour alléger le stockage quand certaines URIs n'ont besoin que de quelques IDS. |
 | `force` | `bool` | `False` par défaut : la sérialisation est **idempotente** — une URI déjà présente avec le même filtre est ignorée (`[SKIP]`). `True` pour (re)sérialiser. |
+| `additive` | `bool` | `False` par défaut. `True` : ne jamais supprimer le groupe shot existant, compléter le filtre d'IDS par union (utilisé par la sérialisation à la demande). |
+| `max_cache_bytes` | `int` \| `None` | Limite totale du store Zarr ; au-delà, les groupes shot les moins récemment utilisés sont évictés (l'URI en cours est protégée). `None` = aucune limite (défaut). |
 | `chunk_size_0` | `int` | Taille du chunk sur l'axe 0 des tableaux `values` (défaut : 8192). |
 
 La fonction retourne `uri_map` : `{uri: clé_de_groupe_Zarr}`. Un `master.h5`
@@ -69,18 +74,24 @@ imas-zarr-serialize uris.txt --zarr-path /tmp/test_imas_cache.zarr --force   # r
 ```
 
 Options : `--ids` (défaut global, surpassé par le `|` d'une ligne), `--tensors`,
-`--chunk-size-0`, `--force`.
+`--chunk-size-0`, `--force`, `--max-cache TAILLE` (ex. `2GB`, `512MiB`) pour
+borner le store par éviction LRU. Sans `--max-cache`, la commande n'applique
+aucune limite (le lecteur, lui, applique 1 GiB par défaut — voir ci-dessous).
 
 ## Étape 2 — Lire un tenseur
 
 ```python
 from imas_zarr_cache import FastImasZarrReader
 
+# Le store n'existe pas encore ? La première lecture le crée à la demande.
 reader = FastImasZarrReader("/tmp/test_imas_cache.zarr")
 
 data = reader.read(uri, "magnetics", "flux_loop[]&flux&data", flux_loop=4)
 print(data.shape)  # (17344,)
 ```
+
+Le constructeur accepte `auto_serialize=True` (défaut) et `max_cache_bytes`
+(défaut : 1 GiB). Voir « Cache intelligent » ci-dessous.
 
 Signature :
 
@@ -121,6 +132,32 @@ reader.read(uri, "magnetics", "time")
 
 Sous-structure statique : un token sans `*_AOS_SHAPE` (ex. `grid` dans
 `profiles_1d[]&grid&rho_tor`) n'est pas un AoS — seul `profiles_1d` est indexable.
+
+## Cache intelligent : sérialisation à la demande et limite de taille
+
+`FastImasZarrReader` peut remplir le cache tout seul :
+
+```python
+reader = FastImasZarrReader("/tmp/test_imas_cache.zarr",
+                            auto_serialize=True,          # défaut
+                            max_cache_bytes=1024**3)      # 1 GiB, défaut
+```
+
+- **Sérialisation à la demande** : si une lecture échoue avec `KeyError`
+  (store absent, URI non sérialisée, ou IDS non sérialisé), le lecteur
+  sérialise **uniquement l'IDS résolu** (ex. `magnetics_1`) en mode
+  additif — les autres IDS déjà présents dans le groupe shot sont conservés —
+  puis relance la lecture. Un tenseur inexistant dans l'IDS relance le
+  `KeyError` d'origine. Passer `auto_serialize=False` pour retrouver le
+  comportement strict (toute lecture manquante lève `KeyError`).
+- **Limite de taille** : après chaque sérialisation, si la taille totale du
+  store dépasse `max_cache_bytes`, les groupes shot (URIs) les moins
+  récemment utilisés sont évictés (récence suivie dans les attrs
+  `last_accessed`, mises à jour au plus une fois par seconde par lecture).
+  L'URI vient d'être lue ou sérialisée est toujours protégée : si elle seule
+  dépasse la limite, elle est conservée avec un avertissement.
+- `serialize_uris_to_zarr` accepte aussi `max_cache_bytes` (défaut : aucune
+  limite) et la CLI `--max-cache 2GB` / `--max-cache 512MiB`.
 
 ## Erreurs
 

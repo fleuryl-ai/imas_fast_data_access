@@ -261,7 +261,9 @@ def test_serialize_ids_by_uri(tmp_path):
         ids_filter=["core_profiles"],  # doit être ignoré au profit du dict
         ids_by_uri={URI: ["magnetics"]},
     )
-    reader2 = FastImasZarrReader(store)
+    # auto_serialize=False : sinon la lecture de T_STATIC re-sérialiserait
+    # l'IDS à la demande au lieu de lever KeyError.
+    reader2 = FastImasZarrReader(store, auto_serialize=False)
     with open_hf() as hf:
         expected = reference_slice(hf, T_1AOS, (4,))
     np.testing.assert_array_equal(reader2.read(URI, *T_1AOS, flux_loop=4), expected)
@@ -273,7 +275,9 @@ def test_serialize_force_overwrites_filter(tmp_path):
     store = str(tmp_path / "cache.zarr")
     serialize_uris_to_zarr([URI], store, ids_filter=["magnetics"])
     serialize_uris_to_zarr([URI], store, ids_filter=["calorimetry"], force=True)
-    reader2 = FastImasZarrReader(store)
+    # auto_serialize=False : sinon la lecture de magnetics re-sérialiserait
+    # l'IDS à la demande (mode additif) au lieu de lever KeyError.
+    reader2 = FastImasZarrReader(store, auto_serialize=False)
     with open_hf() as hf:
         expected = reference_slice(hf, T_2AOS, (0, 0))
     np.testing.assert_array_equal(reader2.read(URI, *T_2AOS, group=0, component=0), expected)
@@ -296,3 +300,97 @@ def test_read_uri_file_with_pipe_filter(tmp_path):
     uris, ids_by_uri = read_uri_file(str(f))
     assert uris == [URI, f"{URI}2"]
     assert ids_by_uri == {URI: ["magnetics", "calorimetry"]}
+
+
+# ---------------------------------------------------------------------
+# Cache intelligent : sérialisation à la demande (lazy, additif)
+# ---------------------------------------------------------------------
+
+def test_lazy_serialize_missing_store(tmp_path):
+    """Store absent : la première lecture crée le store (uniquement l'IDS demandé)."""
+    store = str(tmp_path / "cache.zarr")
+    reader = FastImasZarrReader(store, max_cache_bytes=None)
+    with open_hf() as hf:
+        expected = reference_slice(hf, T_1AOS, (4,))
+    np.testing.assert_array_equal(reader.read(URI, *T_1AOS, flux_loop=4), expected)
+
+    import zarr
+
+    root = zarr.open_group(store, mode="r")
+    shot_key = list(root.groups())[0][0]
+    # Vérifie le filtre effectif stocké : uniquement magnetics.
+    assert root[shot_key].attrs["ids_filter"] == ["magnetics"]
+
+
+def test_lazy_serialize_additive_preserves_existing_ids(tmp_path):
+    """Une lecture d'un IDS non sérialisé complète le groupe sans supprimer les IDS existants."""
+    store = str(tmp_path / "cache.zarr")
+    serialize_uris_to_zarr([URI], store, ids_filter=["magnetics"])
+    reader = FastImasZarrReader(store, max_cache_bytes=None)
+    with open_hf() as hf:
+        expected_2aos = reference_slice(hf, T_2AOS, (0, 0))
+        expected_1aos = reference_slice(hf, T_1AOS, (4,))
+    # Déclenche la sérialisation à la demande de calorimetry.
+    np.testing.assert_array_equal(reader.read(URI, *T_2AOS, group=0, component=0), expected_2aos)
+    # magnetics, sérialisé avant, doit toujours être lisible.
+    np.testing.assert_array_equal(reader.read(URI, *T_1AOS, flux_loop=4), expected_1aos)
+
+
+def test_lazy_serialize_disabled_raises_keyerror(tmp_path):
+    store = str(tmp_path / "cache.zarr")
+    reader = FastImasZarrReader(store, auto_serialize=False)
+    with pytest.raises(KeyError):
+        reader.read(URI, *T_1AOS, flux_loop=0)
+
+
+def test_lazy_serialize_unknown_tensor_raises_original_keyerror(tmp_path):
+    """Un tenseur inexistant dans l'IDS : KeyError d'origine, pas l'échec de sérialisation."""
+    store = str(tmp_path / "cache.zarr")
+    reader = FastImasZarrReader(store, max_cache_bytes=None)
+    with pytest.raises(KeyError):
+        reader.read(URI, "magnetics", "inexistant[]&field&data", inexistant=0)
+
+
+def test_parse_size(tmp_path):
+    from cli import parse_size
+
+    assert parse_size("1024") == 1024
+    assert parse_size("2GB") == 2 * 1000**3
+    assert parse_size("512MiB") == 512 * 1024**2
+    assert parse_size("1.5GiB") == int(1.5 * 1024**3)
+    with pytest.raises(Exception):
+        parse_size("pas-une-taille")
+
+
+# ---------------------------------------------------------------------
+# Éviction LRU : chocs HDF5 synthétiques (deux runs distincts)
+# ---------------------------------------------------------------------
+
+def _make_synthetic_shot(run_dir: Path, ids_name: str = "magnetics") -> str:
+    """Crée un master.h5 avec un lien externe vers un IDS synthétique 1-AoS."""
+    run_dir.mkdir(parents=True, exist_ok=True)
+    ids_file = run_dir / f"{ids_name}.h5"
+    with h5py.File(ids_file, "w") as hf:
+        hf.create_dataset("flux_loop[]&AOS_SHAPE", data=np.array([3]))
+        hf.create_dataset("flux_loop[]&flux&data", data=np.arange(30, dtype=np.float64).reshape(3, 10))
+        hf.create_dataset("flux_loop[]&flux&data_SHAPE", data=np.array([[10], [10], [10]]))
+    with h5py.File(run_dir / "master.h5", "w") as hf:
+        hf[ids_name] = h5py.ExternalLink(str(ids_file), "/")
+    return f"imas:hdf5?path={run_dir}"
+
+
+def test_evict_lru(tmp_path):
+    uri_a = _make_synthetic_shot(tmp_path / "run_a")
+    uri_b = _make_synthetic_shot(tmp_path / "run_b")
+    store = str(tmp_path / "cache.zarr")
+    # Limite entre la taille d'un choc et la taille des deux : le second
+    # passage doit évincer le premier (LRU, URI protégée = vient d'être sérialisée).
+    import zarr
+
+    serialize_uris_to_zarr([uri_a], store, ids_filter=["magnetics"])
+    one_size = sum(p.stat().st_size for p in Path(store).rglob("*") if p.is_file())
+    serialize_uris_to_zarr([uri_b], store, ids_filter=["magnetics"], max_cache_bytes=one_size + 1)
+    root = zarr.open_group(store, mode="r")
+    keys = [name for name, _ in root.groups()]
+    assert len(keys) == 1
+    assert root[keys[0]].attrs["uri"] == uri_b

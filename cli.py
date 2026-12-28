@@ -13,6 +13,7 @@ ligne prend le pas sur l'option globale --ids.
 """
 
 import argparse
+import re
 import sys
 from typing import Dict, List, Optional, Tuple
 
@@ -45,6 +46,33 @@ def _split_csv(value: Optional[str]) -> Optional[List[str]]:
     return [item.strip() for item in value.split(",") if item.strip()]
 
 
+def parse_size(value: str) -> int:
+    """Parse une taille humaine ('2GB', '512MiB', '1024') en octets."""
+    match = re.fullmatch(r"(\d+(?:\.\d+)?)\s*([KMGT]?i?B?)?", value.strip(), re.IGNORECASE)
+    if not match:
+        raise argparse.ArgumentTypeError(f"Taille invalide : {value!r} (ex. '2GB', '512MiB', '1024')")
+    number, suffix = float(match.group(1)), (match.group(2) or "").upper()
+    multipliers = {
+        "": 1,
+        "B": 1,
+        "K": 1000,
+        "KB": 1000,
+        "KIB": 1024,
+        "M": 1000**2,
+        "MB": 1000**2,
+        "MIB": 1024**2,
+        "G": 1000**3,
+        "GB": 1000**3,
+        "GIB": 1024**3,
+        "T": 1000**4,
+        "TB": 1000**4,
+        "TIB": 1024**4,
+    }
+    if suffix not in multipliers:
+        raise argparse.ArgumentTypeError(f"Suffixe de taille inconnu : {suffix!r}")
+    return int(number * multipliers[suffix])
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         description="Sérialise des URIs IMAS HDF5 (master.h5 + liens externes) en Zarr CSR Blosc/LZ4."
@@ -72,6 +100,16 @@ def main(argv: Optional[List[str]] = None) -> int:
         action="store_true",
         help="Resérialiser même si l'URI est déjà présente avec le même filtre d'IDS.",
     )
+    parser.add_argument(
+        "--max-cache",
+        type=parse_size,
+        default=None,
+        metavar="TAILLE",
+        help="Limite totale du store Zarr (ex. '2GB', '512MiB'). Au-delà, les "
+        "groupes shot les moins récemment utilisés sont évictés. "
+        "Défaut : aucune limite pour cette commande (le lecteur applique "
+        "par défaut 1 GiB).",
+    )
     args = parser.parse_args(argv)
 
     uris, ids_by_uri = read_uri_file(args.uri_file)
@@ -87,6 +125,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         chunk_size_0=args.chunk_size_0,
         ids_by_uri=ids_by_uri or None,
         force=args.force,
+        max_cache_bytes=args.max_cache,
     )
     return 0
 

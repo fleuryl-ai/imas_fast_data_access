@@ -1,4 +1,5 @@
 import hashlib
+import time
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, urlparse
@@ -71,6 +72,64 @@ def detect_true_aos_names(hf: h5py.File, ids_name: str, candidate_tokens: List[s
             aos_shape_keys.append(shape_key)
 
     return aos_names, aos_shape_keys
+
+
+# =====================================================================
+# ÉVICTION DU CACHE (LRU par groupe shot / URI)
+# =====================================================================
+
+def _dir_size_bytes(path: Path) -> int:
+    return sum(p.stat().st_size for p in path.rglob("*") if p.is_file())
+
+
+def _evict_lru(zarr_root_path: str, max_cache_bytes: Optional[int], protected_uri: Optional[str] = None) -> None:
+    """
+    Évict les groupes shot (URIs) les moins récemment utilisés tant que la taille
+    totale du store dépasse max_cache_bytes. L'URI protégée (vient d'être lue ou
+    sérialisée) n'est jamais évincée : si elle seule dépasse la limite, on
+    conserve le cache et on prévient.
+    """
+    if max_cache_bytes is None:
+        return
+    root_path = Path(zarr_root_path)
+    if not root_path.exists():
+        return
+    try:
+        root = zarr.open_group(str(root_path), mode="a")
+    except Exception:
+        return
+    protected_key = uri_to_store_key(protected_uri) if protected_uri else None
+    shot_keys = [name for name, _ in root.groups()]
+    if not shot_keys:
+        return
+    while _dir_size_bytes(root_path) > max_cache_bytes:
+        # Récence : attrs last_accessed (posées par read/serialize), sinon l'horodatage
+        # du dossier du groupe (tous les groupes datent de leur dernière écriture).
+        def _recency(key: str) -> float:
+            try:
+                value = root[key].attrs.get("last_accessed")
+                if value is not None:
+                    return float(value)
+            except Exception:
+                pass
+            try:
+                return (root_path / key).stat().st_mtime
+            except Exception:
+                return 0.0
+
+        candidates = sorted(
+            (k for k in shot_keys if k != protected_key), key=_recency
+        )
+        if not candidates:
+            print(
+                f"[WARN] Cache de {zarr_root_path} au-dessus de la limite "
+                f"({max_cache_bytes} octets) : seule l'URI protégée reste, conservation forcée"
+            )
+            return
+        victim = candidates[0]
+        del root[victim]
+        shot_keys.remove(victim)
+        print(f"[EVICT] Groupe shot '{victim}' supprimé (limite de cache dépassée)")
 
 
 # =====================================================================
@@ -207,6 +266,8 @@ def serialize_uris_to_zarr(
     chunk_size_0: int = 8192,
     ids_by_uri: Optional[Dict[str, Optional[List[str]]]] = None,
     force: bool = False,
+    additive: bool = False,
+    max_cache_bytes: Optional[int] = None,
 ) -> Dict[str, str]:
     """
     Parcourt une liste d'URIs IMAS HDF5 (master.h5 + liens externes relatifs),
@@ -224,6 +285,13 @@ def serialize_uris_to_zarr(
         force: Si False (défaut), une URI déjà sérialisée dans le store avec le
             même filtre d'IDS est ignorée (sérialisation préalable idempotente).
             Passer True pour (re)sérialiser.
+        additive: Si True, ne supprime jamais le groupe shot existant et
+            complète le filtre d'IDS par union (utilisé par la sérialisation
+            à la demande). Si False (défaut), un filtre différent supprime le
+            groupe avant ré-sérialisation.
+        max_cache_bytes: Optionnel, limite totale du store Zarr ; au-delà,
+            les groupes shot les moins récemment utilisés sont évictés
+            (l'URI en cours est protégée).
     """
     compressor = Blosc(cname="lz4", clevel=5, shuffle=Blosc.BITSHUFFLE)
     root = zarr.open_group(zarr_root_path, mode="a")
@@ -239,14 +307,26 @@ def serialize_uris_to_zarr(
         effective_ids_filter = ids_by_uri.get(uri, ids_filter) if ids_by_uri is not None else ids_filter
 
         store_key = uri_to_store_key(uri)
-        if store_key in root and not force:
+        if additive and store_key in root:
+            # Mode additif (sérialisation à la demande) : on complète sans
+            # rien supprimer. Un filtre None (tout) absorbe l'existant.
+            existing_filter = root[store_key].attrs.get("ids_filter", None)
+            if effective_ids_filter is None or existing_filter is None:
+                effective_ids_filter = None
+            elif effective_ids_filter != existing_filter:
+                effective_ids_filter = sorted(set(existing_filter) | set(effective_ids_filter))
+            if existing_filter is None or effective_ids_filter == existing_filter:
+                print(f"[SKIP] {uri} déjà sérialisée dans {zarr_root_path} (même filtre d'IDS)")
+                uri_map[uri] = store_key
+                continue
+        elif store_key in root and not force:
             existing = root[store_key].attrs.get("ids_filter", None)
             if existing == effective_ids_filter:
                 print(f"[SKIP] {uri} déjà sérialisée dans {zarr_root_path} (même filtre d'IDS)")
                 uri_map[uri] = store_key
                 continue
             print(f"[WARN] {uri} déjà sérialisée avec un filtre différent ({existing}) : ré-sérialisation")
-        if store_key in root:
+        if store_key in root and not additive:
             # Supprime l'ancien groupe : évite des tenseurs résiduels d'un filtre
             # précédent plus large, que create_group(overwrite=True) ne nettoie pas.
             del root[store_key]
@@ -254,6 +334,7 @@ def serialize_uris_to_zarr(
         shot_group = root.require_group(store_key)
         shot_group.attrs["uri"] = uri
         shot_group.attrs["ids_filter"] = effective_ids_filter
+        shot_group.attrs["last_accessed"] = time.time()
         uri_map[uri] = store_key
 
         print(f"[SERIALIZE] {uri} -> {zarr_root_path}/{store_key}")
@@ -300,6 +381,8 @@ def serialize_uris_to_zarr(
 
     root.attrs["uri_map"] = uri_map
     print(f"[DONE] {len(uri_map)}/{len(uris)} URIs sérialisées dans {zarr_root_path}")
+    if max_cache_bytes is not None:
+        _evict_lru(zarr_root_path, max_cache_bytes, protected_uri=uris[-1] if uris else None)
     return uri_map
 
 
@@ -313,13 +396,70 @@ class FastImasZarrReader:
     Met en cache les handles Zarr et les tableaux offsets_* en RAM pour un accès O(1).
     """
 
-    def __init__(self, zarr_root_path: str):
-        self.root = zarr.open_group(zarr_root_path, mode="r")
+    def __init__(
+        self,
+        zarr_root_path: str,
+        auto_serialize: bool = True,
+        max_cache_bytes: Optional[int] = 1024 * 1024 * 1024,
+    ):
+        self.zarr_root_path = zarr_root_path
+        self.auto_serialize = auto_serialize
+        self.max_cache_bytes = max_cache_bytes
+        try:
+            self.root = zarr.open_group(zarr_root_path, mode="r")
+        except Exception:
+            # Store absent : la première lecture tentera la sérialisation à
+            # la demande (auto_serialize). Sinon l'erreur de lecture suivante
+            # (KeyError) lèvera explicitement.
+            self.root = None  # type: ignore[assignment]
         self._group_cache: Dict[Tuple[str, str], Tuple[zarr.Array, List[str], List[np.ndarray]]] = {}
+        self._last_touch: Dict[str, float] = {}
+
+    def _open_root(self):
+        """Ouvre (ou rouvre) le store en lecture ; None si toujours absent."""
+        try:
+            self.root = zarr.open_group(self.zarr_root_path, mode="r")
+            return self.root
+        except Exception:
+            self.root = None
+            return None
+
+    def _touch(self, uri: str) -> None:
+        """Met à jour la récence du groupe shot (LRU). Best-effort : jamais fatal.
+
+        Au plus une écriture par seconde et par URI : une écriture d'attr à
+        chaque lecture coûterait plus que la lecture Zarr elle-même, pour une
+        résolution LRU largement suffisante.
+        """
+        now = time.time()
+        if now - self._last_touch.get(uri, 0.0) < 1.0:
+            return
+        try:
+            # Les attrs ne sont pas inscriptibles sur un handle ouvert en mode
+            # 'r' : on rouvre le groupe shot en mode 'a' pour la mise à jour.
+            root = zarr.open_group(self.zarr_root_path, mode="a")
+            root[uri_to_store_key(uri)].attrs["last_accessed"] = now
+            self._last_touch[uri] = now
+        except Exception:
+            pass
+
+    def _serialize_on_demand(self, uri: str, resolved_ids_name: str) -> None:
+        """Sérialise uniquement l'IDS demandé, en mode additif, puis rouvre le store."""
+        serialize_uris_to_zarr(
+            [uri],
+            self.zarr_root_path,
+            ids_filter=[resolved_ids_name],
+            additive=True,
+            max_cache_bytes=self.max_cache_bytes,
+        )
+        self._group_cache.clear()
+        self._open_root()
 
     def _load_tensor_meta(self, uri: str, data_key: str):
         key = (uri, data_key)
         if key not in self._group_cache:
+            if self.root is None:
+                raise KeyError(f"Tenseur '{data_key}' introuvable pour l'URI '{uri}' (store absent)")
             store_key = uri_to_store_key(uri)
             safe_name = data_key.replace("&", "__")
             group_path = f"{store_key}/{safe_name}"
@@ -353,8 +493,21 @@ class FastImasZarrReader:
             raise ValueError(
                 f"Le nom de tenseur ne doit pas contenir de '/' (le nom de l'IDS est passé séparément) : {name}"
             )
-        data_key = f"{resolve_ids_name(ids_name, occurrence)}/{name}"
-        values, aos_names, offsets = self._load_tensor_meta(uri, data_key)
+        resolved_ids_name = resolve_ids_name(ids_name, occurrence)
+        data_key = f"{resolved_ids_name}/{name}"
+        try:
+            values, aos_names, offsets = self._load_tensor_meta(uri, data_key)
+        except KeyError as original_error:
+            if not self.auto_serialize:
+                raise
+            try:
+                self._serialize_on_demand(uri, resolved_ids_name)
+                values, aos_names, offsets = self._load_tensor_meta(uri, data_key)
+            except Exception:
+                # L'erreur d'origine (tenseur absent) est plus informative que
+                # l'échec de sérialisation (ex: master.h5 manquant).
+                raise original_error from None
+        self._touch(uri)
 
         if not aos_names:
             return values[:]

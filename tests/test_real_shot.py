@@ -212,6 +212,43 @@ def test_value_error_negative_occurrence(reader):
 
 
 # ---------------------------------------------------------------------
+# Feuilles ragged multi-dim (spectrometer_visible) : *_SHAPE varie sur
+# la 2e dimension (2594x1024 / 1159x1024 / 150x512 / 0x0) — un simple
+# np.concatenate(axis=0) levait ValueError et avortait toute l'IDS.
+# ---------------------------------------------------------------------
+
+@pytest.mark.parametrize("idx", [29, 157])
+def test_spectrometer_ragged_2d_leaf(reader, idx):
+    tensor = ("spectrometer_visible", "channel[]&grating_spectrometer&intensity_spectrum&data")
+    with open_hf() as hf:
+        expected = reference_slice(hf, tensor, (idx,))
+    got = reader.read(URI, *tensor, channel=idx)
+    np.testing.assert_array_equal(got, expected)
+
+
+def test_spectrometer_radiance_two_aos(reader):
+    tensor = (
+        "spectrometer_visible",
+        "channel[]&grating_spectrometer&processed_line[]&radiance&data",
+    )
+    with open_hf() as hf:
+        expected = reference_slice(hf, tensor, (29, 2))
+    np.testing.assert_array_equal(
+        reader.read(URI, *tensor, channel=29, processed_line=2), expected
+    )
+
+
+def test_spectrometer_lazy_serialize_ragged(tmp_path):
+    """Sérialisation à la demande d'un IDS ragged : pas de store partiel en [SKIP]."""
+    store = str(tmp_path / "cache.zarr")
+    reader = FastImasZarrReader(store, max_cache_bytes=None)
+    tensor = ("spectrometer_visible", "channel[]&grating_spectrometer&intensity_spectrum&data")
+    with open_hf() as hf:
+        expected = reference_slice(hf, tensor, (157,))
+    np.testing.assert_array_equal(reader.read(URI, *tensor, channel=157), expected)
+
+
+# ---------------------------------------------------------------------
 # Occurrence (magnetics_1, equilibrium_1)
 # ---------------------------------------------------------------------
 

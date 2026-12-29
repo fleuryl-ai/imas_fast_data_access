@@ -159,15 +159,17 @@ def _convert_dataset_to_zarr_csr(
     # de feuilles pour le dernier niveau) par élément du niveau L, ordre row-major.
     children_counts: List[List[int]] = [[] for _ in range(n_levels)]
     valid_slices: List[np.ndarray] = []
+    leaf_shapes: List[Tuple[int, ...]] = []
 
     def walk(level: int, index_prefix: Tuple[int, ...]) -> None:
         if level == n_levels:
             if f_shape is not None:
                 dims = tuple(int(x) for x in np.ravel(f_shape[index_prefix]))
-                if any(d <= 0 for d in dims):
-                    return
+                # Ne pas sauter les feuilles vides : un offset par élément
+                # du dernier AoS doit toujours exister (taille 0 incluse).
                 sl = raw_data[index_prefix + tuple(slice(0, d) for d in dims)]
                 children_counts[-1].append(sl.shape[0])
+                leaf_shapes.append(dims)
             else:
                 # 1 tenseur fixe par feuille (slicing de toutes les dimensions restantes)
                 n_leaf_dims = raw_data.ndim - n_levels
@@ -204,12 +206,39 @@ def _convert_dataset_to_zarr_csr(
         else:
             values = np.ascontiguousarray(raw_data)
         offsets_dict: Dict[str, np.ndarray] = {}
+        ragged_leaf = False
+        leaf_offsets = None
+        leaf_shapes_arr = None
     else:
         walk(0, ())
+        # Feuilles "ragged" : *_SHAPE varie sur une dimension de feuille
+        # autre que la première (ex: intensity_spectrum&data, 2594x1024
+        # puis 2594x512 selon channel). np.concatenate(axis=0) y échoue.
+        # On aplatit alors chaque feuille et on stocke ses dimensions :
+        # offsets_<dernier AoS> compte les feuilles (1 par élément), pas
+        # les lignes, et leaf_offsets/leaf_shapes localisent chaque feuille.
+        ragged_leaf = (
+            f_shape is not None
+            and bool(valid_slices)
+            and any(s != leaf_shapes[0] for s in leaf_shapes[1:])
+        )
+        leaf_offsets: Optional[np.ndarray] = None
+        leaf_shapes_arr: Optional[np.ndarray] = None
         if valid_slices:
             if valid_slices[0].ndim == 0:
                 # Feuille scalaire : une valeur par élément d'AoS.
                 values = np.ascontiguousarray(np.stack(valid_slices, axis=0))
+            elif ragged_leaf:
+                values = np.ascontiguousarray(
+                    np.concatenate([np.ravel(sl) for sl in valid_slices], axis=0)
+                )
+                sizes = np.asarray(
+                    [int(np.prod(s, dtype=np.int64)) if s else 1 for s in leaf_shapes],
+                    dtype=np.int64,
+                )
+                leaf_offsets = np.zeros(len(sizes) + 1, dtype=np.int64)
+                leaf_offsets[1:] = np.cumsum(sizes)
+                leaf_shapes_arr = np.asarray(leaf_shapes, dtype=np.int64)
             else:
                 values = np.ascontiguousarray(np.concatenate(valid_slices, axis=0))
         else:
@@ -218,7 +247,10 @@ def _convert_dataset_to_zarr_csr(
 
         offsets_dict = {}
         for level, name in enumerate(aos_names):
-            arr = np.asarray(children_counts[level], dtype=np.int64)
+            if ragged_leaf and level == n_levels - 1:
+                arr = np.ones(len(valid_slices), dtype=np.int64)
+            else:
+                arr = np.asarray(children_counts[level], dtype=np.int64)
             off = np.zeros(len(arr) + 1, dtype=np.int64)
             off[1:] = np.cumsum(arr)
             offsets_dict[name] = off
@@ -228,6 +260,15 @@ def _convert_dataset_to_zarr_csr(
     target_group.attrs["aos_names"] = aos_names
     target_group.attrs["field"] = field
     target_group.attrs["has_var_leaf"] = f_shape is not None
+    target_group.attrs["ragged_leaf"] = ragged_leaf
+
+    if leaf_offsets is not None:
+        target_group.create_dataset(
+            "leaf_offsets", data=leaf_offsets, chunks=(max(1, len(leaf_offsets)),), compressor=compressor
+        )
+        target_group.create_dataset(
+            "leaf_shapes", data=leaf_shapes_arr, chunks=(max(1, len(leaf_shapes_arr)),) + leaf_shapes_arr.shape[1:], compressor=compressor
+        )
 
     for name, off in offsets_dict.items():
         target_group.create_dataset(
@@ -331,12 +372,10 @@ def serialize_uris_to_zarr(
             # précédent plus large, que create_group(overwrite=True) ne nettoie pas.
             del root[store_key]
 
+        existed_before = store_key in root
         shot_group = root.require_group(store_key)
-        shot_group.attrs["uri"] = uri
-        shot_group.attrs["ids_filter"] = effective_ids_filter
-        shot_group.attrs["last_accessed"] = time.time()
-        uri_map[uri] = store_key
-
+        # attrs posés seulement après succès : un échec ne doit pas faire
+        # croire (via [SKIP] sur ids_filter égal) que l'IDS est complète.
         print(f"[SERIALIZE] {uri} -> {zarr_root_path}/{store_key}")
 
         # h5py suit automatiquement les liens externes relatifs depuis master.h5,
@@ -344,39 +383,57 @@ def serialize_uris_to_zarr(
         # chaque groupe IDS séparément.
         n_serialized = 0
         n_skipped_text = 0
-        with h5py.File(master_file, "r") as hf:
-            def _visit(rel_name: str, obj, ids_name: str) -> None:
-                nonlocal n_serialized, n_skipped_text
-                if not isinstance(obj, h5py.Dataset):
-                    return
-                # Datasets texte (name, identifier, ...) : non stockables par Zarr/Blosc.
-                if obj.dtype.kind in ("O", "S", "U"):
-                    n_skipped_text += 1
-                    return
-                # Ignorer les datasets auxiliaires IMAS
-                if rel_name.endswith("_AOS_SHAPE") or rel_name.endswith("_SHAPE"):
-                    return
-                if effective_ids_filter is not None and ids_name not in effective_ids_filter:
-                    return
-                name = f"{ids_name}/{rel_name}"
-                if tensor_filter is not None and name not in tensor_filter:
-                    return
+        created_groups: List[str] = []
+        try:
+            with h5py.File(master_file, "r") as hf:
+                def _visit(rel_name: str, obj, ids_name: str) -> None:
+                    nonlocal n_serialized, n_skipped_text
+                    if not isinstance(obj, h5py.Dataset):
+                        return
+                    # Datasets texte (name, identifier, ...) : non stockables par Zarr/Blosc.
+                    if obj.dtype.kind in ("O", "S", "U"):
+                        n_skipped_text += 1
+                        return
+                    # Ignorer les datasets auxiliaires IMAS
+                    if rel_name.endswith("_AOS_SHAPE") or rel_name.endswith("_SHAPE"):
+                        return
+                    if effective_ids_filter is not None and ids_name not in effective_ids_filter:
+                        return
+                    name = f"{ids_name}/{rel_name}"
+                    if tensor_filter is not None and name not in tensor_filter:
+                        return
 
-                # Chemin Zarr : on remplace '&' par '/' pour un nommage propre et sans ambiguïté
-                safe_name = name.replace("&", "__")
-                t_group = shot_group.create_group(safe_name, overwrite=True)
-                _convert_dataset_to_zarr_csr(hf, name, t_group, compressor, chunk_size_0)
-                n_serialized += 1
+                    # Chemin Zarr : on remplace '&' par '/' pour un nommage propre et sans ambiguïté
+                    safe_name = name.replace("&", "__")
+                    created_groups.append(safe_name)
+                    t_group = shot_group.create_group(safe_name, overwrite=True)
+                    _convert_dataset_to_zarr_csr(hf, name, t_group, compressor, chunk_size_0)
+                    n_serialized += 1
 
-            for ids_name in hf.keys():
-                try:
-                    grp = hf[ids_name]
-                except Exception:
-                    continue
-                if not isinstance(grp, h5py.Group):
-                    continue
-                grp.visititems(lambda rel, obj, _ids=ids_name: _visit(rel, obj, _ids))
+                for ids_name in hf.keys():
+                    try:
+                        grp = hf[ids_name]
+                    except Exception:
+                        continue
+                    if not isinstance(grp, h5py.Group):
+                        continue
+                    grp.visititems(lambda rel, obj, _ids=ids_name: _visit(rel, obj, _ids))
 
+        except Exception:
+            # Nettoyage : ne laisser ni groupe shot partiel (nouveau) ni
+            # tenseurs partiels d'un IDS additif, sinon le prochain appel
+            # [SKIP] sur ids_filter égal servirait un cache incomplet.
+            for safe_name in reversed(created_groups):
+                try: del shot_group[safe_name]
+                except Exception: pass
+            if not existed_before:
+                try: del root[store_key]
+                except Exception: pass
+            raise
+        shot_group.attrs["uri"] = uri
+        shot_group.attrs["ids_filter"] = effective_ids_filter
+        shot_group.attrs["last_accessed"] = time.time()
+        uri_map[uri] = store_key
         print(f"[SERIALIZE] {store_key}: {n_serialized} tenseurs, {n_skipped_text} datasets texte ignorés")
 
     root.attrs["uri_map"] = uri_map
@@ -471,7 +528,11 @@ class FastImasZarrReader:
             aos_names = list(grp.attrs["aos_names"])
             values = grp["values"]
             offsets = [grp[f"offsets_{n}"][:] for n in aos_names]
-            self._group_cache[key] = (values, aos_names, offsets)
+            ragged = bool(grp.attrs.get("ragged_leaf", False))
+            leaf_meta = None
+            if ragged:
+                leaf_meta = (grp["leaf_offsets"][:], grp["leaf_shapes"][:])
+            self._group_cache[key] = (values, aos_names, offsets, leaf_meta)
 
         return self._group_cache[key]
 
@@ -496,16 +557,18 @@ class FastImasZarrReader:
         resolved_ids_name = resolve_ids_name(ids_name, occurrence)
         data_key = f"{resolved_ids_name}/{name}"
         try:
-            values, aos_names, offsets = self._load_tensor_meta(uri, data_key)
+            values, aos_names, offsets, leaf_meta = self._load_tensor_meta(uri, data_key)
         except KeyError as original_error:
             if not self.auto_serialize:
                 raise
+            # Erreur de sérialisation : la propager (chaînée à l'origine)
+            # plutôt que de la masquer derrière un KeyError trompeur, qui
+            # laissait croire qu'un store partiel était complet.
+            self._serialize_on_demand(uri, resolved_ids_name)
             try:
-                self._serialize_on_demand(uri, resolved_ids_name)
-                values, aos_names, offsets = self._load_tensor_meta(uri, data_key)
-            except Exception:
-                # L'erreur d'origine (tenseur absent) est plus informative que
-                # l'échec de sérialisation (ex: master.h5 manquant).
+                values, aos_names, offsets, leaf_meta = self._load_tensor_meta(uri, data_key)
+            except KeyError:
+                # Sérialisation réussie mais tenseur absent : KeyError d'origine.
                 raise original_error from None
         self._touch(uri)
 
@@ -532,6 +595,22 @@ class FastImasZarrReader:
                 start, end = int(off[global_idx]), int(off[global_idx + 1])
             else:
                 start, end = int(off[start]), int(off[end])
+
+        if leaf_meta is not None:
+            # start/end sont des indices de feuilles ; values est aplati.
+            leaf_offsets, leaf_shapes = leaf_meta
+            leaves = [
+                np.ascontiguousarray(values[leaf_offsets[i]:leaf_offsets[i + 1]]).reshape(
+                    tuple(int(x) for x in leaf_shapes[i])
+                )
+                for i in range(start, end)
+            ]
+            if len(leaves) == 1:
+                return leaves[0]
+            if all(s.shape == leaves[0].shape for s in leaves):
+                return np.concatenate(leaves, axis=0)
+            # Formes différentes : aucune ndarray unique ne les représente.
+            return leaves  # type: ignore[return-value]
 
         return values[start:end]
 

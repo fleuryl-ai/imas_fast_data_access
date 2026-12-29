@@ -96,7 +96,7 @@ Le constructeur accepte `auto_serialize=True` (défaut) et `max_cache_bytes`
 Signature :
 
 ```python
-reader.read(uri, ids_name, name, occurrence=0, **aos_indices)
+reader.read(uri, ids_name, name, occurrence=0, padding=False, **aos_indices)
 ```
 
 | Argument | Type | Description |
@@ -105,11 +105,14 @@ reader.read(uri, ids_name, name, occurrence=0, **aos_indices)
 | `ids_name` | `str` | Nom **de base** de l'IDS, sans suffixe d'occurrence (ex. `magnetics`, `calorimetry`). |
 | `name` | `str` | Nom du tenseur **sans** le nom de l'IDS, avec les niveaux AoS séparés par `&` et suffixés `[]` (ex. `flux_loop[]&flux&data`, `group[]&component[]&power&data`). Ne doit pas contenir de `/`. |
 | `occurrence` | `int` | Occurrence de l'IDS : `0` → `magnetics`, `1` → `magnetics_1`, `2` → `magnetics_2`… (défaut : 0). |
+| `padding` | `bool` | Pour un tenseur *ragged* (feuilles de formes différentes), empiler les feuilles sélectionnées dans un `ndarray` de forme `(nb_feuilles, *forme_max)` rempli de zéros (défaut : `False`, qui renvoie une `list[np.ndarray]`). Sans effet sur les tenseurs non-ragged. |
 | `**aos_indices` | `int` | Un indice par nom d'AoS (sans `[]`) : `flux_loop=4`, `group=2, component=1`. Un AoS omis concatène **toutes** ses feuilles sous le préfixe donné. |
 
 Retour : `numpy.ndarray` contenant uniquement la tranche valide (padding HDF5
-retiré via `*_SHAPE` / `*_AOS_SHAPE`). Les handles Zarr et les tableaux d'offsets
-sont mis en cache en RAM : les lectures répétées d'un même tenseur sont O(1).
+retiré via `*_SHAPE` / `*_AOS_SHAPE`), sauf sélection de feuilles *ragged* de
+formes différentes sans `padding=True` (liste d'`ndarray`). Les handles Zarr et
+les tableaux d'offsets sont mis en cache en RAM : les lectures répétées d'un
+même tenseur sont O(1).
 
 Exemples :
 

@@ -536,7 +536,9 @@ class FastImasZarrReader:
 
         return self._group_cache[key]
 
-    def read(self, uri: str, ids_name: str, name: str, occurrence: int = 0, **aos_indices) -> np.ndarray:
+    def read(
+        self, uri: str, ids_name: str, name: str, occurrence: int = 0, padding: bool = False, **aos_indices
+    ):
         """
         Lit instantanément un tenseur (ou une tranche d'AoS) depuis le store Zarr.
 
@@ -549,6 +551,18 @@ class FastImasZarrReader:
             reader.read(uri, "magnetics", "flux_loop[]&flux&data", occurrence=1, flux_loop=4)
             reader.read(uri, "calorimetry", "group[]&component[]&power&data", group=2, component=1)
             reader.read(uri, "calorimetry", "group[]&component[]&power&data", group=2)  # Tous les f de group[2]
+
+        Retour : un ``numpy.ndarray`` pour les tenseurs non-ragged, et pour
+        les tenseurs ragged quand une seule feuille est sélectionnée ou que
+        les feuilles sélectionnées ont toutes la même forme. Sans ``padding``,
+        une sélection de feuilles ragged de formes différentes renvoie une
+        ``list[np.ndarray]`` (une feuille par élément du dernier AoS).
+        Avec ``padding=True``, ces feuilles sont au contraire empilées dans
+        un unique ``ndarray`` de forme ``(nb_feuilles, *forme_max)``, où
+        ``forme_max`` est le maximum par dimension sur la sélection demandée
+        et les zones manquantes sont remplies de zéros. ``padding`` est sans
+        effet sur les tenseurs non-ragged (déjà un ``ndarray``) et sur une
+        sélection d'une seule feuille.
         """
         if "/" in name:
             raise ValueError(
@@ -607,6 +621,29 @@ class FastImasZarrReader:
             ]
             if len(leaves) == 1:
                 return leaves[0]
+            if padding:
+                if not leaves:
+                    # Sélection vide : pas de forme maximale calculable ;
+                    # conserver au moins le nombre de dimensions d'une feuille.
+                    if start < len(leaf_shapes):
+                        return np.empty((0,) + tuple(int(x) for x in leaf_shapes[start]), dtype=values.dtype)
+                    return np.empty((0,), dtype=values.dtype)
+                if len({leaf.ndim for leaf in leaves}) != 1:
+                    raise ValueError(
+                        f"padding=True impossible pour '{data_key}' : "
+                        f"les feuilles sélectionnées n'ont pas toutes le même nombre de dimensions "
+                        f"({sorted({leaf.ndim for leaf in leaves})})"
+                    )
+                # forme_max sur la sélection demandée uniquement (pas sur le
+                # tenseur entier) : chaque feuille est placée à l'origine
+                # d'un slot, le reste du slot est laissé à zéro.
+                max_shape = tuple(
+                    max(leaf.shape[d] for leaf in leaves) for d in range(leaves[0].ndim)
+                )
+                padded = np.zeros((len(leaves),) + max_shape, dtype=values.dtype)
+                for i, leaf in enumerate(leaves):
+                    padded[(i,) + tuple(slice(0, d) for d in leaf.shape)] = leaf
+                return padded
             if all(s.shape == leaves[0].shape for s in leaves):
                 return np.concatenate(leaves, axis=0)
             # Formes différentes : aucune ndarray unique ne les représente.

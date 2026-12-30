@@ -178,6 +178,56 @@ def _backfill_dd_versions(root, store_key: str, uri: str) -> None:
     if versions:
         root[store_key].attrs["dd_versions"] = json.dumps(versions)
 
+
+def read_filled_paths_from_master(
+    master_path: "str | Path", ids_filter: Optional[List[str]] = None
+) -> Dict[str, List[str]]:
+    """Chemins remplis par IDS résolu, depuis ``master.h5``.
+
+    Inclut les datasets texte (``name``, ``identifier``, ...) : le store
+    Zarr n'en contient pas, mais ``list_filled_paths`` doit les renvoyer
+    comme l'Access Layer. Les datasets auxiliaires ``*_SHAPE`` /
+    ``*_AOS_SHAPE`` sont exclus. Les chemins sont renvoyés sans ``[]`` et
+    avec des ``/`` (format ``list_filled_paths`` d'IMAS-Python).
+    """
+    filled: Dict[str, List[str]] = {}
+    with h5py.File(master_path, "r") as hf:
+        for ids_name in hf.keys():
+            if ids_filter is not None and ids_name not in ids_filter:
+                continue
+            try:
+                grp = hf[ids_name]
+            except Exception:
+                continue
+            if not isinstance(grp, h5py.Group):
+                continue
+            paths: List[str] = []
+            grp.visititems(
+                lambda rel, obj: paths.append("/".join(
+                    p[:-2] if p.endswith("[]") else p for p in rel.split("&")
+                ))
+                if isinstance(obj, h5py.Dataset)
+                and not rel.endswith("_AOS_SHAPE")
+                and not rel.endswith("_SHAPE")
+                else None
+            )
+            if paths:
+                filled[ids_name] = sorted(set(paths))
+    return filled
+
+
+def _backfill_filled_paths(root, store_key: str, uri: str) -> None:
+    """Complète l'attr ``filled_paths`` d'un store déjà sérialisé (best-effort)."""
+    if "filled_paths" in root[store_key].attrs:
+        return
+    try:
+        master_file = parse_imas_hdf5_uri(uri) / "master.h5"
+        filled = read_filled_paths_from_master(master_file)
+    except Exception:
+        return
+    if filled:
+        root[store_key].attrs["filled_paths"] = json.dumps(filled)
+
 def _convert_dataset_to_zarr_csr(
     hf: h5py.File,
     data_key: str,
@@ -402,6 +452,7 @@ def serialize_uris_to_zarr(
                 print(f"[SKIP] {uri} déjà sérialisée dans {zarr_root_path} (même filtre d'IDS)")
                 uri_map[uri] = store_key
                 _backfill_dd_versions(root, store_key, uri)
+                _backfill_filled_paths(root, store_key, uri)
                 continue
         elif store_key in root and not force:
             existing = root[store_key].attrs.get("ids_filter", None)
@@ -409,6 +460,7 @@ def serialize_uris_to_zarr(
                 print(f"[SKIP] {uri} déjà sérialisée dans {zarr_root_path} (même filtre d'IDS)")
                 uri_map[uri] = store_key
                 _backfill_dd_versions(root, store_key, uri)
+                _backfill_filled_paths(root, store_key, uri)
                 continue
             print(f"[WARN] {uri} déjà sérialisée avec un filtre différent ({existing}) : ré-sérialisation")
         if store_key in root and not additive:
@@ -466,6 +518,9 @@ def serialize_uris_to_zarr(
                 dd_versions = read_dd_versions_from_master(
                     master_file, effective_ids_filter
                 )
+                filled_paths = read_filled_paths_from_master(
+                    master_file, effective_ids_filter
+                )
 
         except Exception:
             # Nettoyage : ne laisser ni groupe shot partiel (nouveau) ni
@@ -486,6 +541,12 @@ def serialize_uris_to_zarr(
             merged = json.loads(existing) if existing else {}
             merged.update(dd_versions)
             shot_group.attrs["dd_versions"] = json.dumps(merged)
+        # Chemins remplis par IDS résolu (texte inclus) pour list_filled_paths.
+        if filled_paths:
+            existing = shot_group.attrs.get("filled_paths")
+            merged = json.loads(existing) if existing else {}
+            merged.update(filled_paths)
+            shot_group.attrs["filled_paths"] = json.dumps(merged)
         shot_group.attrs["last_accessed"] = time.time()
         uri_map[uri] = store_key
         print(f"[SERIALIZE] {store_key}: {n_serialized} tenseurs, {n_skipped_text} datasets texte ignorés")
@@ -738,6 +799,25 @@ class FastImasZarrReader:
             return {}
         try:
             raw = self.root[uri_to_store_key(uri)].attrs.get("dd_versions")
+        except Exception:
+            return {}
+        if not raw:
+            return {}
+        try:
+            return json.loads(raw)
+        except (TypeError, ValueError):
+            return {}
+
+    def filled_paths(self, uri: str) -> Dict[str, List[str]]:
+        """Chemins remplis par IDS résolu (attr ``filled_paths`` du groupe shot).
+
+        Dictionnaire vide si le store est absent ou l'attr pas encore
+        enregistré (les lectures ne lèvent pas d'erreur : c'est au backend
+        de décider quoi faire)."""
+        if self.root is None:
+            return {}
+        try:
+            raw = self.root[uri_to_store_key(uri)].attrs.get("filled_paths")
         except Exception:
             return {}
         if not raw:

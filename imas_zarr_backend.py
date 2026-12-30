@@ -196,16 +196,6 @@ def _absolutize(ctxpath: str, path_string: str) -> str:
     return "/".join(parts[: len(parts) - len(tail)]) + "/" + ctxpath
 
 
-def _absolute_path(ctxpath: str, indices: Tuple[int, ...]) -> str:
-    """Chemin DD absolu d'un ``_ctx_path`` relatif, avec indices AoS.
-
-    ``_ctx_path`` est relatif à l'AoS parent (ex. ``flux/data`` sous
-    ``flux_loop``). On reconstruit le chemin absolu en insérant les
-    indices au fur et à mesure (les AoS sont exactement les composants
-    correspondant aux ``indices`` fixés, dans l'ordre)."""
-    return ctxpath
-
-
 # =====================================================================
 # Contextes paresseux
 # =====================================================================
@@ -259,6 +249,15 @@ class LazyZarrContext:
                                     self.parameters)
             return
         if meta.data_type is IDSDataType.STRUCT_ARRAY:
+            if self.parameters is not None and backend._is_temporal_aos(meta, self.nbc_map):
+                # Slice/sample sur un AoS temporel : remplir l'array
+                # directement (pas de lazy sur ses éléments, comme
+                # get_children qui appelle get_children sur chaque item).
+                backend._fill_temporal_aos_into(
+                    child, meta, self.ids_name, self.occurrence,
+                    self.indices, self.time_mode, self.nbc_map, self.parameters,
+                )
+                return
             size = backend._aos_size(meta, self.ids_name, self.occurrence, self.indices,
                                      self.nbc_map, self.time_mode)
             child._set_lazy_context(LazyArrayStructContext(self, size))
@@ -424,11 +423,11 @@ class ZarrDBEntryImpl(DBEntryImpl):
                 continue
             if child_meta.data_type is IDSDataType.STRUCT_ARRAY:
                 if parameters is not None and self._is_temporal_aos(child_meta, nbc_map):
-                    raise NotImplementedError(
-                        "Les AoS temporels (ex. core_profiles/profiles_1d) ne "
-                        "sont pas supportés par get_slice()/get_sample() : "
-                        "seules les feuilles dynamiques sont réduites."
+                    self._fill_temporal_aos_into(
+                        getattr(structure, name), child_meta, ids_name, occurrence,
+                        indices, time_mode, nbc_map, parameters,
                     )
+                    continue
                 size = self._aos_size(child_meta, ids_name, occurrence, indices,
                                       nbc_map, time_mode)
                 if size > 0:
@@ -465,6 +464,134 @@ class ZarrDBEntryImpl(DBEntryImpl):
         """AoS temporel : son timebase est lui-même un chemin (ex. ``profiles_1d/time``)."""
         _new_path, timebase = _resolve_path(child_meta, nbc_map)
         return bool(timebase) and timebase.endswith("/time")
+
+    # ------------------------------------------------------------------
+    # AoS temporels (get_slice / get_sample)
+    # ------------------------------------------------------------------
+
+    def _temporal_aos_time_vector(self, child_meta, ids_name, occurrence, indices,
+                                  nbc_map) -> np.ndarray:
+        """Vecteur de temps d'un AoS temporel (ex. ``profiles_1d[]&time``)."""
+        _new_path, timebase = _resolve_path(child_meta, nbc_map)
+        parts = child_meta.path_string.split("/")
+        # `timebase` est relatif au parent de l'AoS (ex. `profiles_1d/time`
+        # sous `profiles_1d` -> chemin absolu `profiles_1d/time`).
+        time_path = "/".join(parts[:-1]) + "/" + timebase.split("/")[-1] if len(parts) > 1 else timebase
+        view = self._get_view(ids_name, occurrence, time_path)
+        selected = view
+        for ao_name, idx in zip(view.aos_names, indices):
+            selected = selected.select(**{ao_name: idx})
+        return np.asarray(selected.to_array(), dtype=np.float64)
+
+    def _fill_temporal_aos_into(self, element, child_meta, ids_name, occurrence,
+                                indices, time_mode, nbc_map, parameters) -> None:
+        """Réduit un AoS temporel selon ``parameters`` (slice ou sample)."""
+        from imas_zarr_slices import sample_aos_indices, select_aos_indices
+
+        time_vector = self._temporal_aos_time_vector(
+            child_meta, ids_name, occurrence, indices, nbc_map
+        )
+        if isinstance(parameters, GetSliceParameters):
+            selection = [
+                (select_aos_indices(
+                    time_vector, parameters.time_requested, parameters.interpolation_method
+                ), parameters.time_requested)
+            ]
+        elif isinstance(parameters, GetSampleParameters):
+            triplets = sample_aos_indices(
+                time_vector, parameters.tmin, parameters.tmax,
+                parameters.dtime, parameters.interpolation_method,
+            )
+            if parameters.dtime is None and parameters.interpolation_method in (None, 0):
+                # Sélection brute : `time` = temps stocké de l'élément.
+                selection = [(t, float(time_vector[i])) for t, (i, _hi, _f) in
+                             zip(triplets, triplets)]
+            else:
+                selection = [
+                    (triplet, float(t_req))
+                    for triplet, t_req in zip(
+                        triplets, self._sample_grid_points(parameters)
+                    )
+                ]
+        else:
+            raise TypeError(f"Incorrect type for parameters: {type(parameters)}.")
+
+        if element._lazy:
+            # resize() est interdit sur les IDS paresseux : on écrit
+            # `value` directement, comme IDSStructArray._load().
+            from imas.ids_structure import IDSStructure
+
+            element.value = [IDSStructure(element, element.metadata) for _ in selection]
+        else:
+            element.resize(len(selection))
+        for out_idx, ((i_lo, i_hi, frac), t_req) in enumerate(selection):
+            item = element[out_idx]
+            self._fill_structure(
+                item, ids_name, occurrence, indices + (i_lo,), time_mode,
+                nbc_map, parameters=None,
+            )
+            if frac > 0.0 and i_hi != i_lo:
+                other = element._element_structure
+                self._fill_structure(
+                    other, ids_name, occurrence, indices + (i_hi,), time_mode,
+                    nbc_map, parameters=None,
+                )
+                self._blend_element(item, other, frac)
+                # Le `time` interpolé vaut la valeur requise (comme l'AL).
+                self._set_time_leaf(item, child_meta, t_req)
+            elif isinstance(parameters, GetSampleParameters) and parameters.dtime is not None:
+                # Grille d'échantillonnage : l'AL laisse `time` à défaut.
+                self._unset_time_leaf(item, child_meta)
+
+    @staticmethod
+    def _sample_grid_points(parameters: GetSampleParameters) -> List[float]:
+        """Points de grille de sortie d'un ``get_sample`` (cf. ``_sample_grid``)."""
+        from imas_zarr_slices import _sample_grid
+
+        return [float(t) for t in _sample_grid(
+            parameters.tmin, parameters.tmax, parameters.dtime,
+            parameters.interpolation_method,
+        )]
+
+    def _set_time_leaf(self, element, child_meta, t_requested: float) -> None:
+        """Écrit le `time` interpolé d'un élément d'AoS temporel."""
+        time_meta = child_meta._children.get("time")
+        if time_meta is None:
+            return
+        primitive = getattr(element, "time")
+        primitive._IDSPrimitive__value = float(t_requested)
+
+    def _unset_time_leaf(self, element, child_meta) -> None:
+        """Remet `time` à défaut (quirk ALCore sur les grilles `get_sample`)."""
+        if "time" not in child_meta._children:
+            return
+        primitive = getattr(element, "time")
+        primitive._IDSPrimitive__value = None
+
+    def _blend_element(self, lo, hi, frac: float) -> None:
+        """Mélange les feuilles numériques de ``hi`` dans ``lo`` (interpolation)."""
+        for child_name, child_meta in lo._children.items():
+            if child_meta.data_type is IDSDataType.STRUCTURE:
+                self._blend_element(getattr(lo, child_name), getattr(hi, child_name), frac)
+            elif child_meta.data_type is IDSDataType.STRUCT_ARRAY:
+                lo_arr, hi_arr = getattr(lo, child_name), getattr(hi, child_name)
+                n = min(len(lo_arr), len(hi_arr))
+                for i in range(n):
+                    self._blend_element(lo_arr[i], hi_arr[i], frac)
+            elif child_meta.data_type is IDSDataType.STR:
+                continue  # texte : valeur de l'élément `lo` conservée
+            else:
+                lo_prim, hi_prim = getattr(lo, child_name), getattr(hi, child_name)
+                lo_val, hi_val = lo_prim.value, hi_prim.value
+                if isinstance(lo_val, np.ndarray) and isinstance(hi_val, np.ndarray):
+                    if lo_val.shape == hi_val.shape and lo_val.ndim > 0:
+                        lo_prim._IDSPrimitive__value = (1.0 - frac) * lo_val + frac * hi_val
+                    elif lo_val.ndim == 0 and hi_val.ndim == 0:
+                        lo_prim._IDSPrimitive__value = (1.0 - frac) * lo_val + frac * hi_val
+                elif isinstance(lo_val, (int, float, np.number)) and isinstance(
+                    hi_val, (int, float, np.number)
+                ):
+                    lo_prim._IDSPrimitive__value = (1.0 - frac) * lo_val + frac * hi_val
 
     def _aos_size(
         self,
@@ -762,7 +889,27 @@ class ZarrDBEntryImpl(DBEntryImpl):
         raise NotImplementedError("Le backend Zarr est en lecture seule (delete_data non supporté).")
 
     def list_all_occurrences(self, ids_name: str) -> List[int]:
-        raise NotImplementedError("list_all_occurrences n'est pas supporté par le backend Zarr.")
+        """Occurrences présentes dans le store (dérivées du manifeste ``filled_paths``)."""
+        if self._closed:
+            raise RuntimeError("Database entry is not open.")
+        base = ids_name.rsplit("_", 1)[0] if ids_name.rsplit("_", 1)[-1].isdigit() else ids_name
+        occurrences = set()
+        for resolved in self._reader.filled_paths(self._clean_uri):
+            parts = resolved.rsplit("_", 1)
+            if resolved == base:
+                occurrences.add(0)
+            elif len(parts) == 2 and parts[0] == base and parts[1].isdigit():
+                occurrences.add(int(parts[1]))
+        return sorted(occurrences)
 
     def list_filled_paths(self, ids_name: str, occurrence: int) -> List[str]:
-        raise NotImplementedError("list_filled_paths n'est pas supporté par le backend Zarr.")
+        """Chemins remplis (format ``list_filled_paths`` d'IMAS-Python, sans ``[]``)."""
+        if self._closed:
+            raise RuntimeError("Database entry is not open.")
+        resolved = resolve_ids_name(ids_name, occurrence)
+        filled = self._reader.filled_paths(self._clean_uri)
+        if resolved not in filled:
+            raise DataEntryException(
+                f"IDS {ids_name!r}, occurrence {occurrence} is empty."
+            )
+        return list(filled[resolved])

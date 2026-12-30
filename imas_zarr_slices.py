@@ -93,16 +93,69 @@ def slice_leaf(data, timebase, t_requested: float, interpolation_method: int):
     raise ValueError(f"Interpolation {interpolation_method!r} non supportée pour get_slice.")
 
 
+def select_aos_indices(time_vector, t_requested: float, interpolation_method: int):
+    """Indices ``(i_lo, i_hi, frac)`` d'un AoS temporel pour ``t_requested``.
+
+    ``frac`` est la fraction d'interpolation entre les éléments ``i_lo``
+    et ``i_hi`` : 0 pour CLOSEST/PREVIOUS (``i_lo == i_hi``), dans
+    ``[0, 1)`` pour LINEAR. Hors intervalle, on borne sur le premier /
+    dernier élément (comportement de ``slice_leaf``).
+    """
+    t = _check_timebase(time_vector)
+    if len(t) == 0:
+        raise ValueError("Vecteur de temps vide : impossible de sélectionner un élément d'AoS.")
+    if interpolation_method == CLOSEST_INTERP:
+        idx = select_index(t, t_requested, CLOSEST_INTERP)
+        return idx, idx, 0.0
+    if interpolation_method == PREVIOUS_INTERP:
+        idx = select_index(t, t_requested, PREVIOUS_INTERP)
+        return idx, idx, 0.0
+    if interpolation_method == LINEAR_INTERP:
+        if len(t) == 1:
+            return 0, 0, 0.0
+        if t_requested <= t[0]:
+            return 0, 0, 0.0
+        if t_requested >= t[-1]:
+            return len(t) - 1, len(t) - 1, 0.0
+        lo = int(np.searchsorted(t, t_requested, side="right")) - 1
+        hi = lo + 1
+        return lo, hi, (t_requested - t[lo]) / (t[hi] - t[lo])
+    raise ValueError(f"Interpolation {interpolation_method!r} non supportée pour les AoS temporels.")
+
+
+def sample_aos_indices(time_vector, tmin: float, tmax: float, dtime, interpolation_method):
+    """Liste d'indices ``(i_lo, i_hi, frac)`` pour un ``get_sample`` sur un AoS temporel.
+
+    Sans ``dtime`` ni interpolation : sélection brute dans ``[tmin, tmax]``
+    (chaque élément ``(i, i, 0)``). Avec grille : un triplet par point de
+    grille, interpolation par ``interpolation_method`` (défaut PREVIOUS).
+    """
+    t = _check_timebase(time_vector)
+    if len(t) == 0:
+        raise ValueError("Vecteur de temps vide : impossible d'échantillonner un AoS temporel.")
+    if dtime is None and interpolation_method in (None, UNDEFINED_INTERP):
+        return [(i, i, 0.0) for i in np.flatnonzero((t >= tmin) & (t <= tmax))]
+    grid = _sample_grid(tmin, tmax, dtime, interpolation_method)
+    method = interpolation_method if interpolation_method is not None else PREVIOUS_INTERP
+    return [select_aos_indices(t, float(t_req), method) for t_req in grid]
+
+
 def _sample_grid(tmin: float, tmax: float, dtime, interpolation_method) -> np.ndarray:
-    """Grille de sortie pour ``get_sample`` avec ``dtime`` fourni."""
+    """Grille de sortie pour ``get_sample`` avec ``dtime`` fourni.
+
+    ``dtime`` scalaire **ou** tableau 0D / de taille 1 (``DBEntry`` convertit
+    toujours ``dtime`` en ``np.atleast_1d``) : pas uniforme ``[tmin, tmin+dtime, …]``.
+    Tableau de taille >= 2 : grille explicite.
+    """
     if dtime is None:
         raise ValueError("Grille de sortie : dtime requis.")
-    if np.isscalar(dtime):
-        if dtime <= 0:
-            raise ValueError(f"dtime doit être > 0, reçu {dtime}.")
+    if np.isscalar(dtime) or np.asarray(dtime).size <= 1:
+        step = float(np.asarray(dtime).ravel()[0])
+        if step <= 0:
+            raise ValueError(f"dtime doit être > 0, reçu {step}.")
         # np.arange arrondit mal les bords : on génère avec un compteur.
-        n = int(np.floor((tmax - tmin) / dtime + 1e-9)) + 1
-        grid = tmin + dtime * np.arange(n, dtype=np.float64)
+        n = int(np.floor((tmax - tmin) / step + 1e-9)) + 1
+        grid = tmin + step * np.arange(n, dtype=np.float64)
         if len(grid) and grid[-1] < tmax - 1e-12:
             grid = np.append(grid, tmax)
         return grid

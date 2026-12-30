@@ -155,14 +155,17 @@ with imas.DBEntry(uri, "r", dd_version="3.35.0") as db:
     lazy_ids = db.get("magnetics", lazy=True)  # chargement à la demande
 ```
 
-Lecture seule : `get()`, `get_slice()`, `get_sample()` et `lazy=True`
-sont supportés (les AoS temporels, ex. `core_profiles/profiles_1d`,
-ne le sont pas). La conversion de version DD (`nbc_map`) est appliquée
-comme dans `get_children` : renommages 1:1, absences et `type_change`
-ignorés. `put()`, `delete_data()`, `list_*` lèvent `NotImplementedError`.
-Les datasets texte (`name`, `identifier`, ...) ne sont pas sérialisés.
-`read_dd_version()` est lu dans le store (attr `dd_versions`, enregistré
-à la sérialisation). Voir `examples/get_via_zarr_backend.py` et
+Lecture seule : `get()`, `get_slice()`, `get_sample()`, `lazy=True` et
+les AoS temporels (ex. `core_profiles/profiles_1d`, interpolation
+linéaire du contenu) sont supportés, ainsi que `list_all_occurrences`
+et `list_filled_paths`. La conversion de version DD (`nbc_map`) est
+appliquée comme dans `get_children` : renommages 1:1, absences et
+`type_change` ignorés. `put()` et `delete_data()` lèvent
+`NotImplementedError`. Les datasets texte (`name`, `identifier`, ...)
+ne sont pas sérialisés (leurs chemins sont cependant listés via le
+manifeste `filled_paths`). `read_dd_version()` est lu dans le store
+(attr `dd_versions`, enregistré à la sérialisation). Voir
+`examples/get_via_zarr_backend.py` et
 `examples/get_slice_via_zarr_backend.py`.
 
 ### Vue partagée : `view()` / `AosView`

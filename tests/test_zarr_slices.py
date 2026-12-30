@@ -7,7 +7,9 @@ from imas_zarr_slices import (
     CLOSEST_INTERP,
     LINEAR_INTERP,
     PREVIOUS_INTERP,
+    sample_aos_indices,
     sample_leaf,
+    select_aos_indices,
     select_index,
     slice_leaf,
 )
@@ -87,3 +89,31 @@ def test_sample_grid_explicit_array():
 def test_non_monotonic_timebase_rejected():
     with pytest.raises(ValueError):
         slice_leaf(DATA, np.array([0.0, 2.0, 1.0]), 1.5, LINEAR_INTERP)
+
+
+def test_select_aos_indices_closest_and_previous():
+    assert select_aos_indices(T, 1.6, CLOSEST_INTERP) == (2, 2, 0.0)
+    assert select_aos_indices(T, 1.9, PREVIOUS_INTERP) == (1, 1, 0.0)
+    assert select_aos_indices(T, -1.0, PREVIOUS_INTERP) == (0, 0, 0.0)
+
+
+def test_select_aos_indices_linear():
+    lo, hi, frac = select_aos_indices(T, 1.5, LINEAR_INTERP)
+    assert (lo, hi) == (1, 2)
+    assert frac == pytest.approx(0.5)
+    assert select_aos_indices(T, -1.0, LINEAR_INTERP) == (0, 0, 0.0)
+    assert select_aos_indices(T, 99.0, LINEAR_INTERP) == (3, 3, 0.0)
+
+
+def test_sample_aos_indices_raw_range():
+    assert sample_aos_indices(T, 1.0, 2.0, None, None) == [(1, 1, 0.0), (2, 2, 0.0)]
+
+
+def test_sample_aos_indices_grid_linear():
+    result = sample_aos_indices(T, 0.0, 2.0, 0.5, LINEAR_INTERP)
+    assert result[0] == (0, 0, 0.0)
+    assert result[1][0] == 0 and result[1][1] == 1 and result[1][2] == pytest.approx(0.5)
+    # t=1.0 : frac=0, mais hi=lo+1 (interpolation identité).
+    assert result[2][0] == 1 and result[2][2] == 0.0
+    assert result[3][0] == 1 and result[3][1] == 2 and result[3][2] == pytest.approx(0.5)
+    assert result[-1][0] == 2 and result[-1][2] == 0.0

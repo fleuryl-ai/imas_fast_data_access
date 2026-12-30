@@ -27,11 +27,18 @@ pytestmark = pytest.mark.skipif(
 
 @pytest.fixture()
 def zarr_store(tmp_path):
+    # Occurrences incluses (magnetics_1, core_profiles_1...) pour que
+    # list_all_occurrences soit comparable à imas-core. Filtre explicite :
+    # la sérialisation complète échoue sur un tenseur 5 AoS (préexistant).
     store = str(tmp_path / "cache.zarr")
     serialize_uris_to_zarr(
         [URI],
         store,
-        ids_filter=["magnetics", "spectrometer_visible"],
+        ids_filter=[
+            "magnetics", "magnetics_1",
+            "spectrometer_visible", "spectrometer_visible_1",
+            "core_profiles", "core_profiles_1", "core_profiles_2", "core_profiles_3",
+        ],
         force=True,
     )
     return store
@@ -104,6 +111,49 @@ def test_real_shot_get_slice_matches_imas_core(zarr_store, installed):
         core_ids = db.get_slice("magnetics", 370.0, PREVIOUS_INTERP)
     assert zarr_ids.flux_loop[4].flux.data.shape == (1,)
     np.testing.assert_array_equal(zarr_ids.flux_loop[4].flux.data, core_ids.flux_loop[4].flux.data)
+
+
+def test_real_shot_temporal_aos_slice_matches_imas_core(zarr_store, installed):
+    from imas.ids_defs import LINEAR_INTERP, PREVIOUS_INTERP
+
+    with imas.DBEntry(f"{URI};zarr_store={zarr_store}", "r", dd_version=DD_VERSION) as db:
+        zarr_lin = db.get_slice("core_profiles", 32.2, LINEAR_INTERP)
+        zarr_prev = db.get_slice("core_profiles", 32.2, PREVIOUS_INTERP)
+    with imas.DBEntry(URI, "r", dd_version=DD_VERSION) as db:
+        core_lin = db.get_slice("core_profiles", 32.2, LINEAR_INTERP)
+        core_prev = db.get_slice("core_profiles", 32.2, PREVIOUS_INTERP)
+    assert len(zarr_lin.profiles_1d) == len(core_lin.profiles_1d) == 1
+    assert zarr_lin.profiles_1d[0].time == 32.2
+    np.testing.assert_allclose(
+        zarr_lin.profiles_1d[0].grid.rho_tor, core_lin.profiles_1d[0].grid.rho_tor
+    )
+    np.testing.assert_array_equal(
+        zarr_prev.profiles_1d[0].grid.rho_tor, core_prev.profiles_1d[0].grid.rho_tor
+    )
+    assert zarr_prev.profiles_1d[0].time == core_prev.profiles_1d[0].time
+
+
+def test_real_shot_temporal_aos_sample_matches_imas_core(zarr_store, installed):
+    from imas.ids_defs import LINEAR_INTERP
+
+    with imas.DBEntry(f"{URI};zarr_store={zarr_store}", "r", dd_version=DD_VERSION) as db:
+        zarr_ids = db.get_sample("core_profiles", 32.0, 33.0, 0.5, LINEAR_INTERP)
+    with imas.DBEntry(URI, "r", dd_version=DD_VERSION) as db:
+        core_ids = db.get_sample("core_profiles", 32.0, 33.0, 0.5, LINEAR_INTERP)
+    assert len(zarr_ids.profiles_1d) == len(core_ids.profiles_1d)
+    for z, c in zip(zarr_ids.profiles_1d, core_ids.profiles_1d):
+        np.testing.assert_allclose(z.grid.rho_tor, c.grid.rho_tor)
+
+
+def test_real_shot_list_filled_paths_and_occurrences(zarr_store, installed):
+    with imas.DBEntry(f"{URI};zarr_store={zarr_store}", "r", dd_version=DD_VERSION) as db:
+        zarr_occ = db.list_all_occurrences("magnetics")
+        zarr_paths = db.list_filled_paths("magnetics", 0)
+    with imas.DBEntry(URI, "r", dd_version=DD_VERSION) as db:
+        core_occ = db.list_all_occurrences("magnetics")
+        core_paths = db.list_filled_paths("magnetics", 0)
+    assert zarr_occ == core_occ
+    assert sorted(zarr_paths) == sorted(core_paths)
 
 
 def test_real_shot_dd_conversion_3_35_to_3_39(zarr_store, installed):

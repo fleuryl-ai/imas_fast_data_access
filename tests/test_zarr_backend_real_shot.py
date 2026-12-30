@@ -83,3 +83,38 @@ def test_real_shot_spectrometer_visible_matches_imas_core(zarr_store, installed)
         zarr_ids.channel[233].grating_spectrometer.processed_line[0].radiance.data,
         core_ids.channel[233].grating_spectrometer.processed_line[0].radiance.data,
     )
+
+
+def test_real_shot_lazy_matches_imas_core(zarr_store, installed):
+    with imas.DBEntry(f"{URI};zarr_store={zarr_store}", "r", dd_version=DD_VERSION) as db:
+        zarr_ids = db.get("magnetics", lazy=True)
+        assert len(zarr_ids.flux_loop) > 4
+        zarr_value = zarr_ids.flux_loop[4].flux.data
+    with imas.DBEntry(URI, "r", dd_version=DD_VERSION) as db:
+        core_ids = db.get("magnetics")
+    np.testing.assert_array_equal(zarr_value, core_ids.flux_loop[4].flux.data)
+
+
+def test_real_shot_get_slice_matches_imas_core(zarr_store, installed):
+    from imas.ids_defs import PREVIOUS_INTERP
+
+    with imas.DBEntry(f"{URI};zarr_store={zarr_store}", "r", dd_version=DD_VERSION) as db:
+        zarr_ids = db.get_slice("magnetics", 370.0, PREVIOUS_INTERP)
+    with imas.DBEntry(URI, "r", dd_version=DD_VERSION) as db:
+        core_ids = db.get_slice("magnetics", 370.0, PREVIOUS_INTERP)
+    assert zarr_ids.flux_loop[4].flux.data.shape == (1,)
+    np.testing.assert_array_equal(zarr_ids.flux_loop[4].flux.data, core_ids.flux_loop[4].flux.data)
+
+
+def test_real_shot_dd_conversion_3_35_to_3_39(zarr_store, installed):
+    """Conversion de version (nbc_map) : store DD 3.35.0 -> destination 3.39.0."""
+    with imas.DBEntry(
+        f"{URI};zarr_store={zarr_store}", "r", dd_version="3.39.0"
+    ) as db:
+        zarr_ids = db.get("magnetics", autoconvert=True)
+    with imas.DBEntry(URI, "r", dd_version="3.39.0") as db:
+        core_ids = db.get("magnetics", autoconvert=True)
+    assert zarr_ids.metadata.name == "magnetics"
+    np.testing.assert_array_equal(
+        zarr_ids.flux_loop[4].flux.data, core_ids.flux_loop[4].flux.data
+    )

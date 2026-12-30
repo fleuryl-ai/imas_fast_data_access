@@ -67,6 +67,16 @@ def store(tmp_path):
         {"flux_loop": [0, 2, 4, 6]},
         [1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
     )
+    # Timebase de flux/data : même offsets (flux_loop) ; valeurs temps.
+    _add_tensor(
+        shot,
+        "magnetics/flux_loop[]&flux&time",
+        ["flux_loop"],
+        {"flux_loop": [0, 2, 4, 6]},
+        [0.0, 1.0, 0.0, 1.0, 0.0, 1.0],
+    )
+    # time global (homogène) de l'IDS.
+    _add_tensor(shot, "magnetics/time", [], {}, [0.0, 1.0])
     # spectrometer_visible/.../radiance&data : channel[0] : (3,) et (2,) ;
     # channel[1] : (0,) et (1,). offsets_channel : cumsum des processed_line
     # par canal (2 + 2) ; offsets_processed_line : positions globales des
@@ -173,17 +183,14 @@ def test_get_rejects_non_r_mode(store):
         )
 
 
-def test_get_rejects_lazy_and_slice(store):
-    impl = ZarrDBEntryImpl.from_uri(
-        f"{URI};zarr_store={store}", "r", imas.IDSFactory(version=DD_VERSION)
-    )
-    from imas.backends.db_entry_impl import GetSliceParameters
-
-    dest = imas.IDSFactory(version=DD_VERSION).new("magnetics")
-    with pytest.raises(NotImplementedError):
-        impl.get("magnetics", 0, None, dest, True, None)
-    with pytest.raises(NotImplementedError):
-        impl.get("magnetics", 0, GetSliceParameters(0.0, 0), dest, False, None)
+def test_get_lazy_and_slice_now_supported(store, installed):
+    # lazy=True via DBEntry (qui crée la destination avec _lazy=True).
+    # La lecture à la demande doit se faire avant la fermeture du DBEntry.
+    with imas.DBEntry(f"{URI};zarr_store={store}", "r", dd_version=DD_VERSION) as db:
+        dest = db.get("magnetics", lazy=True)
+        assert len(dest.flux_loop) == 3  # taille résolue à la demande
+        np.testing.assert_array_equal(dest.flux_loop[0].flux.data, [1.0, 2.0])
+        np.testing.assert_array_equal(dest.flux_loop[2].flux.data, [5.0, 6.0])
 
 
 def test_put_and_delete_not_supported(store):

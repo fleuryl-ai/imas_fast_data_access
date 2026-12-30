@@ -17,11 +17,15 @@ Exemple :
     with imas.DBEntry(uri, "r", dd_version="3.35.0") as db:
         ids = db.get("spectrometer_visible")  # lu depuis le store Zarr
 
-Portée (phase 1) : ``get()`` complet uniquement, lecture seule, sans
-``lazy`` ni conversion de version DD (``nbc_map``). ``get_slice`` /
-``get_sample`` / ``put`` lèvent ``NotImplementedError``. Les datasets
-texte (``name``, ``identifier``, ``ids_properties/comment``, ...) ne sont
-pas sérialisés : leurs valeurs restent à défaut.
+Portée : ``get()``, ``get_slice()`` et ``get_sample()`` (lecture seule).
+Le chargement paresseux (``lazy=True``) est supporté pour ``get()`` et
+``get_slice()``. La conversion de version DD (``nbc_map``) est supportée
+à la manière de ``db_entry_helpers.get_children`` : renommages 1:1,
+absences ignorées, ``type_change`` ignorés. ``put`` / ``delete_data`` /
+``list_*`` lèvent ``NotImplementedError``. Les datasets texte (``name``,
+``identifier``, ``ids_properties/comment``, ...) ne sont pas sérialisés :
+leurs valeurs restent à défaut. Les AoS temporels (ex. ``core_profiles/
+profiles_1d``) ne sont pas supportés par ``get_slice``/``get_sample``.
 """
 
 import logging
@@ -31,7 +35,11 @@ from urllib.parse import urlparse, urlunparse
 
 import numpy as np
 
-from imas.backends.db_entry_impl import DBEntryImpl
+from imas.backends.db_entry_impl import (
+    DBEntryImpl,
+    GetSampleParameters,
+    GetSliceParameters,
+)
 from imas.exception import DataEntryException
 from imas.ids_data_type import IDSDataType
 from imas.ids_defs import IDS_TIME_MODES, IDS_TIME_MODE_INDEPENDENT
@@ -46,6 +54,7 @@ from imas_zarr_cache import (
     read_dd_versions_from_master,
     resolve_ids_name,
 )
+from imas_zarr_slices import sample_leaf, slice_leaf
 
 logger = logging.getLogger(__name__)
 
@@ -134,7 +143,7 @@ def is_installed() -> bool:
 
 
 # =====================================================================
-# Backend
+# Helpers DD
 # =====================================================================
 
 def _iter_numeric_leaves(child_meta):
@@ -153,13 +162,155 @@ def _iter_numeric_leaves(child_meta):
             yield child
 
 
+def _resolve_path(child_meta, nbc_map: Optional[NBCPathMap]):
+    """Chemin absolu à lire (version stockée) + timebase, comme ``get_children``.
+
+    Retourne ``(new_path, timebase)`` où ``new_path`` est le chemin DD
+    **absolu** de la version stockée (``path_string`` en l'absence de
+    ``nbc_map`` ; ``ctxpath`` est relatif à l'AoS parent et doit être
+    re-rattaché au chemin absolu), ou ``None`` pour « ignorer »
+    (élément absent ou ``type_change``).
+    """
+    path = child_meta.path_string
+    if nbc_map and path in nbc_map:
+        if nbc_map.path[path] is None:
+            return None, None  # élément absent dans la version stockée
+        return _absolutize(nbc_map.ctxpath[path], path), nbc_map.tbp[path]
+    if nbc_map and path in nbc_map.type_change:
+        return None, None  # type_change : non géré (comme get_children)
+    return path, child_meta.timebasepath
+
+
+def _absolutize(ctxpath: str, path_string: str) -> str:
+    """Chemin absolu à partir d'un ``ctxpath`` relatif (ex. ``flux/data``).
+
+    Le ``ctxpath`` est la queue relative dans la version stockée ; on
+    conserve le préfixe (AoS et structures parentes) de ``path_string``
+    et on y rattache ``ctxpath``. Si ``ctxpath`` est déjà un suffixe de
+    ``path_string``, le chemin absolu est inchangé.
+    """
+    parts = path_string.split("/")
+    tail = ctxpath.split("/")
+    if len(tail) <= len(parts) and parts[-len(tail):] == tail:
+        return path_string
+    return "/".join(parts[: len(parts) - len(tail)]) + "/" + ctxpath
+
+
+def _absolute_path(ctxpath: str, indices: Tuple[int, ...]) -> str:
+    """Chemin DD absolu d'un ``_ctx_path`` relatif, avec indices AoS.
+
+    ``_ctx_path`` est relatif à l'AoS parent (ex. ``flux/data`` sous
+    ``flux_loop``). On reconstruit le chemin absolu en insérant les
+    indices au fur et à mesure (les AoS sont exactement les composants
+    correspondant aux ``indices`` fixés, dans l'ordre)."""
+    return ctxpath
+
+
+# =====================================================================
+# Contextes paresseux
+# =====================================================================
+
+class LazyZarrContext:
+    """Contexte paresseux Zarr : miroir de ``LazyContext`` (netCDF).
+
+    Implémente ``get_child(child)``, appelé par ``IDSStructure.__getattr__``
+    pour charger un enfant à la demande. ``indices`` : préfixe AoS fixé
+    pour la structure parente (dans l'ordre des AoS du tenseur).
+    """
+
+    __slots__ = ("backend", "ids_name", "occurrence", "indices", "time_mode", "nbc_map", "parameters")
+
+    def __init__(
+        self,
+        backend: "ZarrDBEntryImpl",
+        ids_name: str,
+        occurrence: int,
+        indices: Tuple[int, ...] = (),
+        time_mode: int = 0,
+        nbc_map: Optional[NBCPathMap] = None,
+        parameters: Optional[Any] = None,
+    ) -> None:
+        self.backend = backend
+        self.ids_name = ids_name
+        self.occurrence = occurrence
+        self.indices = indices
+        self.time_mode = time_mode
+        self.nbc_map = nbc_map
+        self.parameters = parameters
+
+    def get_child(self, child) -> None:
+        backend = self.backend
+        if backend._closed:
+            raise RuntimeError(
+                "Cannot lazy load the requested data: the data entry is no longer "
+                "available for reading. Hint: did you close() the DBEntry?"
+            )
+        meta = child.metadata
+        if self.time_mode == IDS_TIME_MODE_INDEPENDENT and meta.type.is_dynamic:
+            return
+        resolved = _resolve_path(meta, self.nbc_map)
+        if resolved[0] is None:
+            return
+        new_path, timebase = resolved
+        if self.nbc_map and (new_path != meta.path_string or timebase != meta.timebasepath):
+            # Chemin renommé : on lit via le chemin de la version stockée.
+            backend._fill_leaf_lazy(child, new_path, timebase, self.ids_name,
+                                    self.occurrence, self.indices, self.time_mode,
+                                    self.parameters)
+            return
+        if meta.data_type is IDSDataType.STRUCT_ARRAY:
+            size = backend._aos_size(meta, self.ids_name, self.occurrence, self.indices,
+                                     self.nbc_map, self.time_mode)
+            child._set_lazy_context(LazyArrayStructContext(self, size))
+        elif meta.data_type is IDSDataType.STRUCTURE:
+            child._set_lazy_context(self)
+        else:
+            backend._fill_leaf_lazy(child, new_path, timebase, self.ids_name,
+                                    self.occurrence, self.indices, self.time_mode,
+                                    self.parameters)
+
+
+class LazyArrayStructContext(LazyZarrContext):
+    """Contexte paresseux pour un ``IDSStructArray`` : ``size`` + ``iterate_to_index``."""
+
+    __slots__ = ("size",)
+
+    def __init__(self, parent: LazyZarrContext, size: int) -> None:
+        super().__init__(
+            parent.backend, parent.ids_name, parent.occurrence, parent.indices,
+            parent.time_mode, parent.nbc_map, parent.parameters,
+        )
+        self.size = size
+
+    def get_context(self) -> "LazyArrayStructContext":
+        # IDSStructArray._load() s'attend à un objet avec un attribut ``size``.
+        if self.backend._closed:
+            raise RuntimeError("Database entry is not open.")
+        return self
+
+    def iterate_to_index(self, index: int) -> LazyZarrContext:
+        return LazyZarrContext(
+            self.backend, self.ids_name, self.occurrence, self.indices + (index,),
+            self.time_mode, self.nbc_map, self.parameters,
+        )
+
+
+# =====================================================================
+# Backend
+# =====================================================================
+
 class ZarrDBEntryImpl(DBEntryImpl):
     """Implémentation lecture seule de ``DBEntryImpl`` sur le store Zarr.
 
     ``get()`` remplit un ``IDSToplevel`` en parcourant sa métadonnée DD
     (comme ``db_entry_helpers.get_children``), en lisant chaque tenseur
     via ``FastImasZarrReader.view()`` (matérialisé une fois, vues
-    partagées). Seuls ``get()`` et ``read_dd_version()`` sont implémentés.
+    partagées). ``lazy=True`` installe un ``LazyZarrContext`` à la place
+    du remplissage immédiat. ``get_slice``/``get_sample`` réduisent les
+    feuilles dynamiques (les AoS temporels sont refusés). ``nbc_map``
+    est appliqué comme dans ``get_children`` (renommages 1:1, absences
+    et ``type_change`` ignorés). Seuls ``get()`` et ``read_dd_version()``
+    sont implémentés.
     """
 
     def __init__(self, uri: str, mode: str, factory: IDSFactory) -> None:
@@ -212,22 +363,26 @@ class ZarrDBEntryImpl(DBEntryImpl):
     ) -> IDSToplevel:
         if self._closed:
             raise RuntimeError("Database entry is not open.")
-        if parameters is not None:
-            raise NotImplementedError(
-                "get_slice()/get_sample() ne sont pas supportés par le backend Zarr."
-            )
-        if lazy:
-            raise NotImplementedError(
-                "Le chargement paresseux (lazy=True) n'est pas supporté "
-                "par le backend Zarr."
-            )
-        if nbc_map is not None:
-            raise NotImplementedError(
-                "La conversion de version DD (nbc_map) n'est pas supportée "
-                "par le backend Zarr : utiliser la version DD stockée."
-            )
+        if parameters is not None and not isinstance(
+            parameters, (GetSliceParameters, GetSampleParameters)
+        ):
+            raise TypeError(f"Incorrect type for parameters: {type(parameters)}.")
         time_mode = self._read_time_mode(ids_name, occurrence)
-        self._fill_structure(destination, ids_name, occurrence, (), time_mode)
+        if parameters is not None and destination.metadata.type is not None:
+            # Les IDS de type CONSTANT n'ont pas de données temporelles :
+            # le slice/sample se comporte comme un get() (cf. ALDBEntryImpl).
+            from imas.ids_metadata import IDSType
+
+            if destination.metadata.type is IDSType.CONSTANT:
+                parameters = None
+        if lazy:
+            destination._set_lazy_context(
+                LazyZarrContext(self, ids_name, occurrence, (), time_mode, nbc_map, parameters)
+            )
+            return destination
+        self._fill_structure(
+            destination, ids_name, occurrence, (), time_mode, nbc_map, parameters
+        )
         return destination
 
     def _read_time_mode(self, ids_name: str, occurrence: int) -> int:
@@ -257,6 +412,8 @@ class ZarrDBEntryImpl(DBEntryImpl):
         occurrence: int,
         indices: Tuple[int, ...],
         time_mode: int,
+        nbc_map: Optional[NBCPathMap] = None,
+        parameters: Optional[Any] = None,
     ) -> None:
         """Remplissage récursif, miroir de ``get_children`` (sans lazy).
 
@@ -266,28 +423,48 @@ class ZarrDBEntryImpl(DBEntryImpl):
             if time_mode == IDS_TIME_MODE_INDEPENDENT and child_meta.type.is_dynamic:
                 continue
             if child_meta.data_type is IDSDataType.STRUCT_ARRAY:
-                size = self._aos_size(child_meta, ids_name, occurrence, indices)
+                if parameters is not None and self._is_temporal_aos(child_meta, nbc_map):
+                    raise NotImplementedError(
+                        "Les AoS temporels (ex. core_profiles/profiles_1d) ne "
+                        "sont pas supportés par get_slice()/get_sample() : "
+                        "seules les feuilles dynamiques sont réduites."
+                    )
+                size = self._aos_size(child_meta, ids_name, occurrence, indices,
+                                      nbc_map, time_mode)
                 if size > 0:
                     element = getattr(structure, name)
                     element.resize(size)
                     for i, item in enumerate(element):
                         self._fill_structure(
-                            item, ids_name, occurrence, indices + (i,), time_mode
+                            item, ids_name, occurrence, indices + (i,), time_mode,
+                            nbc_map, parameters,
                         )
             elif child_meta.data_type is IDSDataType.STRUCTURE:
                 self._fill_structure(
-                    getattr(structure, name), ids_name, occurrence, indices, time_mode
+                    getattr(structure, name), ids_name, occurrence, indices, time_mode,
+                    nbc_map, parameters,
                 )
             else:
+                new_path, timebase = _resolve_path(child_meta, nbc_map)
+                if new_path is None:
+                    continue
                 # Feuille : le nombre d'indices à fixer est celui des AoS
                 # présents dans son chemin DD (les AoS frère, ex.
                 # `channel/energy` sous `channel`, ne doivent pas être fixés).
                 n_ao = len(
-                    self._tensor_aos_names_for(ids_name, occurrence, child_meta.path_string)
+                    self._tensor_aos_names_for(ids_name, occurrence, new_path)
                 )
                 self._fill_leaf(
-                    structure, name, child_meta, ids_name, occurrence, indices[:n_ao]
+                    structure, name, child_meta, new_path, timebase,
+                    ids_name, occurrence, indices[:n_ao], time_mode,
+                    nbc_map, parameters,
                 )
+
+    @staticmethod
+    def _is_temporal_aos(child_meta, nbc_map: Optional[NBCPathMap]) -> bool:
+        """AoS temporel : son timebase est lui-même un chemin (ex. ``profiles_1d/time``)."""
+        _new_path, timebase = _resolve_path(child_meta, nbc_map)
+        return bool(timebase) and timebase.endswith("/time")
 
     def _aos_size(
         self,
@@ -295,11 +472,16 @@ class ZarrDBEntryImpl(DBEntryImpl):
         ids_name: str,
         occurrence: int,
         indices: Tuple[int, ...],
+        nbc_map: Optional[NBCPathMap] = None,
+        time_mode: int = 0,
     ) -> int:
         """Nombre d'éléments du prochain AoS, via une vue sur une feuille descendante."""
         for leaf in _iter_numeric_leaves(child_meta):
+            new_path, _timebase = _resolve_path(leaf, nbc_map)
+            if new_path is None:
+                continue
             try:
-                view = self._get_view(ids_name, occurrence, leaf.path_string)
+                view = self._get_view(ids_name, occurrence, new_path)
             except KeyError:
                 continue  # feuille descendante non sérialisée : essayer la suivante
             selected = view
@@ -308,17 +490,27 @@ class ZarrDBEntryImpl(DBEntryImpl):
             return selected.next_level_size()
         return 0  # AoS sans données numériques sérialisées
 
+    # ------------------------------------------------------------------
+    # Feuilles
+    # ------------------------------------------------------------------
+
     def _fill_leaf(
         self,
         structure,
         name: str,
         child_meta,
+        new_path: str,
+        timebase: str,
         ids_name: str,
         occurrence: int,
         indices: Tuple[int, ...],
+        time_mode: int,
+        nbc_map: Optional[NBCPathMap] = None,
+        parameters: Optional[Any] = None,
     ) -> None:
+        """Remplit une feuille de données (non-lazy)."""
         try:
-            view = self._get_view(ids_name, occurrence, child_meta.path_string)
+            view = self._get_view(ids_name, occurrence, new_path)
         except KeyError:
             # Dataset texte (name, identifier, ...) : non sérialisé, garder le défaut.
             return
@@ -328,19 +520,124 @@ class ZarrDBEntryImpl(DBEntryImpl):
         data = selected.to_array()
         if data is None:
             return
+        if parameters is not None and child_meta.type.is_dynamic:
+            data, _t_out = self._apply_slice(
+                data, view, indices, timebase, time_mode, parameters, ids_name, occurrence
+            )
+            self._set_leaf(structure, name, child_meta, data, force=True)
+            return
+        self._set_leaf(structure, name, child_meta, data)
+
+    def _fill_leaf_lazy(
+        self,
+        child,
+        new_path: str,
+        timebase: str,
+        ids_name: str,
+        occurrence: int,
+        indices: Tuple[int, ...],
+        time_mode: int,
+        parameters: Optional[Any] = None,
+    ) -> None:
+        """Remplit une feuille à la demande (mode lazy, valeurs en lecture seule)."""
+        meta = child.metadata
+        try:
+            view = self._get_view(ids_name, occurrence, new_path)
+        except KeyError:
+            return
+        selected = view
+        for ao_name, idx in zip(view.aos_names, indices):
+            selected = selected.select(**{ao_name: idx})
+        data = selected.to_array()
+        if data is None:
+            return
+        if parameters is not None and meta.type.is_dynamic:
+            data, _t_out = self._apply_slice(
+                data, view, indices, timebase, time_mode, parameters, ids_name, occurrence
+            )
+        if meta.ndim == 0:
+            arr = np.asarray(data)
+            if arr.size != 1:
+                return
+            value = arr.ravel()[0]
+            if value == meta.data_type.default:
+                return
+        else:
+            value = np.asarray(data)
+            if value.ndim:
+                value = value.view()
+                value.flags.writeable = False
+        child._IDSPrimitive__value = value
+
+    @staticmethod
+    def _set_leaf(structure, name: str, child_meta, data, *, force: bool = False) -> None:
         primitive = getattr(structure, name)
         if child_meta.ndim == 0:
             arr = np.asarray(data)
             if arr.size != 1:
                 return
             value = arr.ravel()[0]
-            if value == child_meta.data_type.default:
+            if not force and value == child_meta.data_type.default:
                 # Même règle que get_children : ne pas écrire la valeur par défaut.
                 return
         else:
             value = data
         # Contournage du setter IDSPrimitive, comme get_children.
         primitive._IDSPrimitive__value = value
+
+    # ------------------------------------------------------------------
+    # Slice / sample
+    # ------------------------------------------------------------------
+
+    def _apply_slice(self, data, view, indices, timebase, time_mode, parameters,
+                     ids_name, occurrence):
+        """Réduit une feuille dynamique selon ``parameters`` ; retourne (data, t_out).
+
+        Le ``timebasepath`` est relatif au contexte AoS courant (ex.
+        ``flux/time`` pour ``flux_loop/flux/data``) : on le résout en
+        remplaçant son premier composant par le chemin absolu du tenseur
+        jusqu'à l'AoS courant (le ``view`` courant donne le chemin via
+        ``data_key``). En mode homogène, le timebase est le ``time`` global
+        de l'IDS (chemin ``time``).
+        """
+        from imas.ids_defs import IDS_TIME_MODE_HOMOGENEOUS
+
+        if not timebase:
+            raise NotImplementedError(
+                "Feuille dynamique sans timebase : get_slice()/get_sample() non supportés."
+            )
+        tensor_path = self._view_tensor_path(view)
+        if time_mode == IDS_TIME_MODE_HOMOGENEOUS:
+            timebase_path = "time"
+        else:
+            # `timebase` = `radiance/time` : le dernier composant du
+            # tenseur est le champ (`data`), le précédent est le nœud
+            # parent (`radiance`). On rattache `timebase` à ce parent.
+            parent = "/".join(tensor_path.split("/")[:-1])
+            timebase_path = f"{parent}/{timebase.split('/')[-1]}"
+        try:
+            tb_view = self._get_view(ids_name, occurrence, timebase_path)
+        except KeyError as exc:
+            raise DataEntryException(
+                f"Timebase '{timebase_path}' introuvable pour le tenseur "
+                f"'{tensor_path}' (get_slice()/get_sample() impossible)."
+            ) from exc
+        selected_tb = tb_view
+        for ao_name, idx in zip(tb_view.aos_names, indices):
+            selected_tb = selected_tb.select(**{ao_name: idx})
+        tb_data = np.asarray(selected_tb.to_array())
+        if isinstance(parameters, GetSliceParameters):
+            return slice_leaf(data, tb_data, parameters.time_requested,
+                              parameters.interpolation_method)
+        if isinstance(parameters, GetSampleParameters):
+            return sample_leaf(data, tb_data, parameters.tmin, parameters.tmax,
+                               parameters.dtime, parameters.interpolation_method)
+        raise TypeError(f"Incorrect type for parameters: {type(parameters)}.")
+
+    def _view_tensor_path(self, view: AosView) -> str:
+        """Chemin DD (sans ``[]``) du tenseur d'une vue, depuis son ``data_key``."""
+        return "/".join(p[:-2] if p.endswith("[]") else p
+                        for p in view.data_key.rsplit("/", 1)[-1].split("&"))
 
     # ------------------------------------------------------------------
     # Résolution chemin DD -> nom de tenseur Zarr / vue
@@ -397,6 +694,7 @@ class ZarrDBEntryImpl(DBEntryImpl):
             shot = root[uri_to_store_key(self._clean_uri)]
         except Exception:
             return index
+
         def _walk(grp) -> None:
             try:
                 data_key = grp.attrs.get("data_key", "")

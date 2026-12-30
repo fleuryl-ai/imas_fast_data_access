@@ -151,14 +151,19 @@ install()
 uri = "imas:hdf5?path=/data/west/54924/0;zarr_store=/tmp/test_imas_cache.zarr"
 with imas.DBEntry(uri, "r", dd_version="3.35.0") as db:
     ids = db.get("spectrometer_visible")  # lu depuis le store Zarr
+    ids_slice = db.get_slice("magnetics", 370.0, imas.ids_defs.PREVIOUS_INTERP)
+    lazy_ids = db.get("magnetics", lazy=True)  # chargement à la demande
 ```
 
-`get()` complet uniquement (lecture seule) : `lazy=True`,
-`get_slice()`/`get_sample()`, `put()` et la conversion de version DD
-lèvent `NotImplementedError`. Les datasets texte (`name`, `identifier`,
-...) ne sont pas sérialisés. `read_dd_version()` est lu dans le store
-(attr `dd_versions`, enregistré à la sérialisation). Voir
-`examples/get_via_zarr_backend.py`.
+Lecture seule : `get()`, `get_slice()`, `get_sample()` et `lazy=True`
+sont supportés (les AoS temporels, ex. `core_profiles/profiles_1d`,
+ne le sont pas). La conversion de version DD (`nbc_map`) est appliquée
+comme dans `get_children` : renommages 1:1, absences et `type_change`
+ignorés. `put()`, `delete_data()`, `list_*` lèvent `NotImplementedError`.
+Les datasets texte (`name`, `identifier`, ...) ne sont pas sérialisés.
+`read_dd_version()` est lu dans le store (attr `dd_versions`, enregistré
+à la sérialisation). Voir `examples/get_via_zarr_backend.py` et
+`examples/get_slice_via_zarr_backend.py`.
 
 ### Vue partagée : `view()` / `AosView`
 

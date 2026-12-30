@@ -156,6 +156,31 @@ def test_real_shot_list_filled_paths_and_occurrences(zarr_store, installed):
     assert sorted(zarr_paths) == sorted(core_paths)
 
 
+def test_real_shot_text_leaves_match_imas_core(zarr_store, installed):
+    with imas.DBEntry(f"{URI};zarr_store={zarr_store}", "r", dd_version=DD_VERSION) as db:
+        zarr_mag = db.get("magnetics")
+        zarr_mag_lazy = db.get("magnetics", lazy=True)
+        assert zarr_mag_lazy.bpol_probe[1].name == zarr_mag.bpol_probe[1].name
+        zarr_sv = db.get("spectrometer_visible")
+    with imas.DBEntry(URI, "r", dd_version=DD_VERSION) as db:
+        core_mag = db.get("magnetics")
+        core_sv = db.get("spectrometer_visible")
+    assert zarr_mag.bpol_probe[0].name == core_mag.bpol_probe[0].name == "bpol_probe(BNORM)"
+    assert zarr_mag.bpol_probe[0].identifier == core_mag.bpol_probe[0].identifier
+    assert (
+        zarr_mag.ids_properties.version_put.data_dictionary
+        == core_mag.ids_properties.version_put.data_dictionary == "3.35.0"
+    )
+    assert (
+        zarr_sv.channel[29].grating_spectrometer.processed_line[2].label
+        == core_sv.channel[29].grating_spectrometer.processed_line[2].label == "UN_3883"
+    )
+    assert (
+        zarr_sv.channel[0].grating_spectrometer.processed_line[0].label
+        == core_sv.channel[0].grating_spectrometer.processed_line[0].label
+    )
+
+
 def test_real_shot_dd_conversion_3_35_to_3_39(zarr_store, installed):
     """Conversion de version (nbc_map) : store DD 3.35.0 -> destination 3.39.0."""
     with imas.DBEntry(

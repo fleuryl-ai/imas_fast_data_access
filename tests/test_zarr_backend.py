@@ -11,6 +11,8 @@ Les tenseurs testés existent dans la DD 3.35.0 (vérifié) :
         (2 AoS, feuilles ragged 1D)
 """
 
+import json
+
 import numpy as np
 import pytest
 import zarr
@@ -18,7 +20,7 @@ import zarr
 import imas
 
 from imas_zarr_backend import ZarrDBEntryImpl, install, is_installed, uninstall
-from imas_zarr_cache import uri_to_store_key
+from imas_zarr_cache import FastImasZarrReader, uri_to_store_key
 
 URI = "imas:hdf5?path=/data/west/54924/0"
 DD_VERSION = "3.35.0"
@@ -44,6 +46,20 @@ def _add_tensor(shot, data_key, aos_names, offsets, values, ragged=False,
     return grp
 
 
+def _add_text(shot, data_key, aos_names, shape, values):
+    # Format phase 4 : groupe `texts/<chemin avec '__'>` dont les attrs
+    # portent `data_key`/`aos_names`/`field`/`is_text`/`shape` et `values`
+    # JSON (liste aplatie row-major). `shape` = forme du tableau brut HDF5.
+    grp = shot.create_group(f"texts/{data_key.replace('&', '__')}")
+    grp.attrs["data_key"] = data_key
+    grp.attrs["aos_names"] = list(aos_names)
+    grp.attrs["field"] = data_key.rsplit("&", 1)[-1]
+    grp.attrs["is_text"] = True
+    grp.attrs["shape"] = list(shape)
+    grp.attrs["values"] = json.dumps(list(values))
+    return grp
+
+
 @pytest.fixture()
 def store(tmp_path):
     store = str(tmp_path / "cache.zarr")
@@ -57,6 +73,52 @@ def store(tmp_path):
     # homogeneous_time (scalaire, sans AoS) : 1 = homogène pour les deux IDS.
     _add_tensor(shot, "magnetics/ids_properties&homogeneous_time", [], {}, [1])
     _add_tensor(shot, "spectrometer_visible/ids_properties&homogeneous_time", [], {}, [1])
+
+    # magnetics/bpol_probe[]&poloidal_angle : 2 sondes (feuille numérique
+    # servant à ancrer la taille de l'AoS bpol_probe ; les STR ci-dessous
+    # ne sont pas consultés par _aos_size).
+    _add_tensor(
+        shot,
+        "magnetics/bpol_probe[]&poloidal_angle",
+        ["bpol_probe"],
+        {"bpol_probe": [0, 1, 2]},
+        [0.0, 1.0],
+    )
+    # magnetics/ids_properties&version_put&data_dictionary : STR 0D sans AoS.
+    _add_text(shot, "magnetics/ids_properties&version_put&data_dictionary", [], (), ["3.35.0"])
+    # magnetics/bpol_probe[]&name / &identifier : STR 0D, 1 AoS.
+    _add_text(
+        shot,
+        "magnetics/bpol_probe[]&name",
+        ["bpol_probe"],
+        (2,),
+        ["bpol_probe(BNORM)", "bpol_probe(BVERT)"],
+    )
+    _add_text(
+        shot,
+        "magnetics/bpol_probe[]&identifier",
+        ["bpol_probe"],
+        (2,),
+        ["identifiernotdefined", "identifiernotdefined"],
+    )
+    # spectrometer_visible/channel[]&grating_spectrometer&processed_line[]&label :
+    # STR 0D, 2 AoS, 2 canaux x 2 lignes.
+    _add_text(
+        shot,
+        "spectrometer_visible/channel[]&grating_spectrometer&processed_line[]&label",
+        ["channel", "processed_line"],
+        (2, 2),
+        ["", "UN_3883", "OTHER_LABEL", ""],
+    )
+    # spectrometer_visible/channel[]&filter_spectrometer&line_labels :
+    # STR 1D, 1 AoS (feuille ND).
+    _add_text(
+        shot,
+        "spectrometer_visible/channel[]&filter_spectrometer&line_labels",
+        ["channel"],
+        (2, 3),
+        ["He-I", "", "H-alpha", "O-II", "", ""],
+    )
 
     # magnetics/flux_loop[]&flux&data : 3 boucles, 2 valeurs par boucle.
     # `values` est aplati (offsets compte les valeurs, pas les lignes).
@@ -191,6 +253,71 @@ def test_get_lazy_and_slice_now_supported(store, installed):
         assert len(dest.flux_loop) == 3  # taille résolue à la demande
         np.testing.assert_array_equal(dest.flux_loop[0].flux.data, [1.0, 2.0])
         np.testing.assert_array_equal(dest.flux_loop[2].flux.data, [5.0, 6.0])
+
+
+def test_read_text_synthetic(store):
+    reader = FastImasZarrReader(store, auto_serialize=False)
+    # STR 0D sans AoS : retourne une `str` (pas un tableau de taille 1).
+    assert (
+        reader.read_text(URI, "magnetics", "ids_properties&version_put&data_dictionary")
+        == "3.35.0"
+    )
+    # STR 0D, 1 AoS.
+    assert reader.read_text(URI, "magnetics", "bpol_probe[]&name", bpol_probe=0) == "bpol_probe(BNORM)"
+    assert reader.read_text(URI, "magnetics", "bpol_probe[]&name", bpol_probe=1) == "bpol_probe(BVERT)"
+    assert (
+        reader.read_text(URI, "magnetics", "bpol_probe[]&identifier", bpol_probe=1)
+        == "identifiernotdefined"
+    )
+    # STR 0D, 2 AoS.
+    assert reader.read_text(
+        URI, "spectrometer_visible",
+        "channel[]&grating_spectrometer&processed_line[]&label",
+        channel=0, processed_line=1,
+    ) == "UN_3883"
+    assert reader.read_text(
+        URI, "spectrometer_visible",
+        "channel[]&grating_spectrometer&processed_line[]&label",
+        channel=1, processed_line=0,
+    ) == "OTHER_LABEL"
+    # STR 1D (feuille ND) : tableau object de chaînes.
+    np.testing.assert_array_equal(
+        reader.read_text(
+            URI, "spectrometer_visible", "channel[]&filter_spectrometer&line_labels", channel=0
+        ),
+        np.array(["He-I", "", "H-alpha"], dtype=object),
+    )
+    # Texte absent : KeyError (pas de sérialisation à la demande).
+    with pytest.raises(KeyError):
+        reader.read_text(URI, "magnetics", "ids_properties&comment")
+
+
+def test_get_text_leaves_non_lazy(store, installed):
+    with imas.DBEntry(f"{URI};zarr_store={store}", "r", dd_version=DD_VERSION) as db:
+        idc = db.get("magnetics")
+    assert idc.ids_properties.version_put.data_dictionary == "3.35.0"
+    assert idc.bpol_probe[0].name == "bpol_probe(BNORM)"
+    assert idc.bpol_probe[1].name == "bpol_probe(BVERT)"
+    assert idc.bpol_probe[0].identifier == "identifiernotdefined"
+    # STR 2 AoS : le groupe `texts/...` doit être découvert par l'index AoS.
+    with imas.DBEntry(f"{URI};zarr_store={store}", "r", dd_version=DD_VERSION) as db:
+        sv = db.get("spectrometer_visible")
+    assert sv.channel[0].grating_spectrometer.processed_line[1].label == "UN_3883"
+    assert sv.channel[1].grating_spectrometer.processed_line[0].label == "OTHER_LABEL"
+    # STR 1D (feuille ND) : tableau de chaînes.
+    assert list(sv.channel[0].filter_spectrometer.line_labels) == ["He-I", "", "H-alpha"]
+
+
+def test_get_text_leaves_lazy(store, installed):
+    with imas.DBEntry(f"{URI};zarr_store={store}", "r", dd_version=DD_VERSION) as db:
+        dest = db.get("magnetics", lazy=True)
+        assert dest.ids_properties.version_put.data_dictionary == "3.35.0"
+        assert dest.bpol_probe[0].name == "bpol_probe(BNORM)"
+        assert dest.bpol_probe[1].name == "bpol_probe(BVERT)"
+        assert dest.bpol_probe[0].identifier == "identifiernotdefined"
+        sv = db.get("spectrometer_visible", lazy=True)
+        assert sv.channel[1].grating_spectrometer.processed_line[0].label == "OTHER_LABEL"
+        assert list(sv.channel[0].filter_spectrometer.line_labels) == ["He-I", "", "H-alpha"]
 
 
 def test_put_and_delete_not_supported(store):

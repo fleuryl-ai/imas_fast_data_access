@@ -179,6 +179,48 @@ def _backfill_dd_versions(root, store_key: str, uri: str) -> None:
         root[store_key].attrs["dd_versions"] = json.dumps(versions)
 
 
+def _decode_text_value(raw) -> str:
+    """Décode une valeur texte HDF5 (bytes ou str) en ``str``."""
+    if isinstance(raw, bytes):
+        return raw.decode("utf-8", errors="replace")
+    return str(raw)
+
+
+def _convert_dataset_to_zarr_text(
+    hf: h5py.File,
+    data_key: str,
+    target_group: zarr.Group,
+) -> None:
+    """Stocke un dataset texte en attr JSON.
+
+    Les datasets texte (``name``, ``identifier``, ...) sont des tableaux
+    d'``object`` de bytes, non stockables par Zarr/Blosc. On les stocke
+    sous ``texts/<ids>/<chemin>`` avec les mêmes ``attrs`` que les
+    tenseurs CSR (``data_key``, ``aos_names``, ``field``) et un attr
+    ``values`` JSON : liste aplatie (row-major) des chaînes décodées en
+    UTF-8, avec ``shape`` pour reconstruire le tenseur. Les dims
+    d'AoS sont exactement les premières dims du tableau brut
+    (``_SHAPE`` non présent pour les textes).
+    """
+    ids_name, candidate_tokens, field = parse_tensor_name(data_key)
+    aos_names, _aos_shape_keys = detect_true_aos_names(hf, ids_name, candidate_tokens)
+
+    raw = hf[data_key][()]
+    raw = np.asarray(raw, dtype=object)
+    decoded = np.array(
+        [_decode_text_value(v) for v in np.ravel(raw)], dtype=object
+    ).reshape(raw.shape)
+
+    target_group.attrs["data_key"] = data_key
+    target_group.attrs["aos_names"] = aos_names
+    target_group.attrs["field"] = field
+    target_group.attrs["is_text"] = True
+    target_group.attrs["shape"] = list(decoded.shape)
+    target_group.attrs["values"] = json.dumps(
+        [str(v) for v in np.ravel(decoded)]
+    )
+
+
 def read_filled_paths_from_master(
     master_path: "str | Path", ids_filter: Optional[List[str]] = None
 ) -> Dict[str, List[str]]:
@@ -478,17 +520,13 @@ def serialize_uris_to_zarr(
         # mais File.visititems() ne descend PAS dans ces liens : on parcourt donc
         # chaque groupe IDS séparément.
         n_serialized = 0
-        n_skipped_text = 0
+        n_text = 0
         created_groups: List[str] = []
         try:
             with h5py.File(master_file, "r") as hf:
                 def _visit(rel_name: str, obj, ids_name: str) -> None:
-                    nonlocal n_serialized, n_skipped_text
+                    nonlocal n_serialized, n_text
                     if not isinstance(obj, h5py.Dataset):
-                        return
-                    # Datasets texte (name, identifier, ...) : non stockables par Zarr/Blosc.
-                    if obj.dtype.kind in ("O", "S", "U"):
-                        n_skipped_text += 1
                         return
                     # Ignorer les datasets auxiliaires IMAS
                     if rel_name.endswith("_AOS_SHAPE") or rel_name.endswith("_SHAPE"):
@@ -501,6 +539,18 @@ def serialize_uris_to_zarr(
 
                     # Chemin Zarr : on remplace '&' par '/' pour un nommage propre et sans ambiguïté
                     safe_name = name.replace("&", "__")
+                    if obj.dtype.kind in ("O", "S", "U"):
+                        # Datasets texte (name, identifier, ...) : non
+                        # stockables par Zarr/Blosc, stockés en attr JSON
+                        # sous `texts/<chemin>`.
+                        text_group = shot_group.create_group(
+                            f"texts/{safe_name}", overwrite=True
+                        )
+                        created_groups.append(f"texts/{safe_name}")
+                        _convert_dataset_to_zarr_text(hf, name, text_group)
+                        n_text += 1
+                        return
+
                     created_groups.append(safe_name)
                     t_group = shot_group.create_group(safe_name, overwrite=True)
                     _convert_dataset_to_zarr_csr(hf, name, t_group, compressor, chunk_size_0)
@@ -535,7 +585,7 @@ def serialize_uris_to_zarr(
             raise
         shot_group.attrs["uri"] = uri
         shot_group.attrs["ids_filter"] = effective_ids_filter
-        # Version DD stockée par IDS (les datasets texte ne sont pas sérialisés).
+        # Version DD stockée par IDS (les datasets texte sont sous `texts/`).
         if dd_versions:
             existing = shot_group.attrs.get("dd_versions")
             merged = json.loads(existing) if existing else {}
@@ -549,7 +599,7 @@ def serialize_uris_to_zarr(
             shot_group.attrs["filled_paths"] = json.dumps(merged)
         shot_group.attrs["last_accessed"] = time.time()
         uri_map[uri] = store_key
-        print(f"[SERIALIZE] {store_key}: {n_serialized} tenseurs, {n_skipped_text} datasets texte ignorés")
+        print(f"[SERIALIZE] {store_key}: {n_serialized} tenseurs, {n_text} datasets texte")
 
     root.attrs["uri_map"] = uri_map
     print(f"[DONE] {len(uri_map)}/{len(uris)} URIs sérialisées dans {zarr_root_path}")
@@ -826,6 +876,36 @@ class FastImasZarrReader:
             return json.loads(raw)
         except (TypeError, ValueError):
             return {}
+
+    def read_text(
+        self, uri: str, ids_name: str, name: str, occurrence: int = 0, **aos_indices
+    ):
+        """Lit un dataset texte (``name``, ``identifier``, ...) depuis ``texts/``.
+
+        Retourne une ``str`` pour les feuilles 0D, un ``ndarray`` object
+        (de chaînes) pour les feuilles ND, en appliquant les indices AoS
+        (préfixe, dans l'ordre). Lève ``KeyError`` si le dataset n'est pas
+        stocké (ex. store sérialisé avant la phase 4).
+        """
+        if self.root is None:
+            raise KeyError(f"Texte '{name}' introuvable pour l'URI '{uri}' (store absent)")
+        resolved = resolve_ids_name(ids_name, occurrence)
+        group_path = (
+            f"{uri_to_store_key(uri)}/texts/{resolved}/{name.replace('&', '__')}"
+        )
+        if group_path not in self.root:
+            raise KeyError(f"Texte '{name}' introuvable pour l'URI '{uri}' (clé: {group_path})")
+        grp = self.root[group_path]
+        aos_names = list(grp.attrs["aos_names"])
+        shape = list(grp.attrs["shape"])
+        values = json.loads(grp.attrs["values"])
+        arr = np.array(values, dtype=object).reshape(shape)
+        if not aos_names:
+            return arr[()] if arr.ndim == 0 else arr
+        # indices AoS : on découpe les premières dims (dans l'ordre).
+        sl = tuple(aos_indices[n] for n in aos_names)
+        result = arr[sl]
+        return result if isinstance(result, str) else result
 
     def _serialize_on_demand(self, uri: str, resolved_ids_name: str) -> None:
         """Sérialise uniquement l'IDS demandé, en mode additif, puis rouvre le store."""

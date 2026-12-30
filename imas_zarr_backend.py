@@ -21,11 +21,12 @@ Portée : ``get()``, ``get_slice()`` et ``get_sample()`` (lecture seule).
 Le chargement paresseux (``lazy=True``) est supporté pour ``get()`` et
 ``get_slice()``. La conversion de version DD (``nbc_map``) est supportée
 à la manière de ``db_entry_helpers.get_children`` : renommages 1:1,
-absences ignorées, ``type_change`` ignorés. ``put`` / ``delete_data`` /
-``list_*`` lèvent ``NotImplementedError``. Les datasets texte (``name``,
-``identifier``, ``ids_properties/comment``, ...) ne sont pas sérialisés :
-leurs valeurs restent à défaut. Les AoS temporels (ex. ``core_profiles/
-profiles_1d``) ne sont pas supportés par ``get_slice``/``get_sample``.
+absences ignorées, ``type_change`` ignorés. ``list_all_occurrences`` et
+``list_filled_paths`` sont supportés. ``put`` / ``delete_data`` lèvent
+``NotImplementedError``. Les datasets texte (``name``, ``identifier``, ...)
+sont stockés en attr JSON sous ``texts/`` et lus par ``get()`` (non-lazy
+et lazy). Les AoS temporels (ex. ``core_profiles/profiles_1d``) sont
+supportés par ``get_slice``/``get_sample``.
 """
 
 import logging
@@ -304,12 +305,13 @@ class ZarrDBEntryImpl(DBEntryImpl):
     ``get()`` remplit un ``IDSToplevel`` en parcourant sa métadonnée DD
     (comme ``db_entry_helpers.get_children``), en lisant chaque tenseur
     via ``FastImasZarrReader.view()`` (matérialisé une fois, vues
-    partagées). ``lazy=True`` installe un ``LazyZarrContext`` à la place
-    du remplissage immédiat. ``get_slice``/``get_sample`` réduisent les
-    feuilles dynamiques (les AoS temporels sont refusés). ``nbc_map``
-    est appliqué comme dans ``get_children`` (renommages 1:1, absences
-    et ``type_change`` ignorés). Seuls ``get()`` et ``read_dd_version()``
-    sont implémentés.
+    partagées) et chaque feuille texte via ``read_text()``. ``lazy=True``
+    installe un ``LazyZarrContext`` à la place du remplissage immédiat.
+    ``get_slice``/``get_sample`` réduisent les feuilles dynamiques et les
+    AoS temporels. ``nbc_map`` est appliqué comme dans ``get_children``
+    (renommages 1:1, absences et ``type_change`` ignorés).
+    ``list_all_occurrences`` / ``list_filled_paths`` lisent les manifestes
+    du store.
     """
 
     def __init__(self, uri: str, mode: str, factory: IDSFactory) -> None:
@@ -636,10 +638,15 @@ class ZarrDBEntryImpl(DBEntryImpl):
         parameters: Optional[Any] = None,
     ) -> None:
         """Remplit une feuille de données (non-lazy)."""
+        if child_meta.data_type is IDSDataType.STR:
+            self._fill_text_leaf(
+                structure, name, child_meta, new_path, ids_name, occurrence, indices
+            )
+            return
         try:
             view = self._get_view(ids_name, occurrence, new_path)
         except KeyError:
-            # Dataset texte (name, identifier, ...) : non sérialisé, garder le défaut.
+            # Tenseur absent du store : garder le défaut.
             return
         selected = view
         for ao_name, idx in zip(view.aos_names, indices):
@@ -655,6 +662,34 @@ class ZarrDBEntryImpl(DBEntryImpl):
             return
         self._set_leaf(structure, name, child_meta, data)
 
+    def _fill_text_leaf(
+        self,
+        structure,
+        name: str,
+        child_meta,
+        new_path: str,
+        ids_name: str,
+        occurrence: int,
+        indices: Tuple[int, ...],
+    ) -> None:
+        """Remplit une feuille texte (STR) depuis ``texts/`` (attr JSON)."""
+        try:
+            values = self._read_text(
+                ids_name, occurrence, new_path, indices
+            )
+        except KeyError:
+            # Store sérialisé avant la phase 4 : garder le défaut.
+            return
+        if child_meta.ndim == 0:
+            if values is None or values == child_meta.data_type.default:
+                return
+            getattr(structure, name)._IDSPrimitive__value = values
+        else:
+            arr = np.asarray(values, dtype=object)
+            if arr.size == 0:
+                return
+            getattr(structure, name)._IDSPrimitive__value = arr
+
     def _fill_leaf_lazy(
         self,
         child,
@@ -668,6 +703,23 @@ class ZarrDBEntryImpl(DBEntryImpl):
     ) -> None:
         """Remplit une feuille à la demande (mode lazy, valeurs en lecture seule)."""
         meta = child.metadata
+        if meta.data_type is IDSDataType.STR:
+            try:
+                values = self._read_text(ids_name, occurrence, new_path, indices)
+            except KeyError:
+                return
+            if meta.ndim == 0:
+                if values is None or values == meta.data_type.default:
+                    return
+                child._IDSPrimitive__value = values
+            else:
+                arr = np.asarray(values, dtype=object)
+                if arr.size == 0:
+                    return
+                arr = arr.view()
+                arr.flags.writeable = False
+                child._IDSPrimitive__value = arr
+            return
         try:
             view = self._get_view(ids_name, occurrence, new_path)
         except KeyError:
@@ -838,6 +890,19 @@ class ZarrDBEntryImpl(DBEntryImpl):
 
         _walk(shot)
         return index
+
+    def _read_text(self, ids_name: str, occurrence: int, new_path: str,
+                   indices: Tuple[int, ...]):
+        """Lire une feuille texte par son chemin DD absolu (avec ``[]``)."""
+        tensor_name = self._resolve_tensor(ids_name, occurrence, new_path)
+        aos_names = self._tensor_aos_names_for(ids_name, occurrence, new_path)
+        return self._reader.read_text(
+            self._clean_uri,
+            ids_name,
+            tensor_name,
+            occurrence=occurrence,
+            **dict(zip(aos_names, indices)),
+        )
 
     def _get_view(self, ids_name: str, occurrence: int, path_string: str) -> AosView:
         tensor_name = self._resolve_tensor(ids_name, occurrence, path_string)

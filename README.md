@@ -54,7 +54,9 @@ Arguments :
 
 La fonction retourne `uri_map` : `{uri: clé_de_groupe_Zarr}`. Un `master.h5`
 introuvable est ignoré avec un avertissement `[WARN]`. Les datasets texte
-(`dtype` de kind `O`, `S` ou `U`, ex. `name`, `identifier`) ne sont pas stockés.
+(`dtype` de kind `O`, `S` ou `U`, ex. `name`, `identifier`) sont stockés en
+attr JSON sous `texts/<ids>/<chemin>` (champ `values` aplati + `shape`),
+lus par `FastImasZarrReader.read_text()` et par le backend `DBEntry.get()`.
 
 ### Via la CLI
 
@@ -161,9 +163,9 @@ linéaire du contenu) sont supportés, ainsi que `list_all_occurrences`
 et `list_filled_paths`. La conversion de version DD (`nbc_map`) est
 appliquée comme dans `get_children` : renommages 1:1, absences et
 `type_change` ignorés. `put()` et `delete_data()` lèvent
-`NotImplementedError`. Les datasets texte (`name`, `identifier`, ...)
-ne sont pas sérialisés (leurs chemins sont cependant listés via le
-manifeste `filled_paths`). `read_dd_version()` est lu dans le store
+`NotImplementedError`. Les datasets texte (`name`, `identifier`, ...) sont
+stockés en attr JSON sous `texts/` et lus par `get()` (non-lazy et lazy).
+`read_dd_version()` est lu dans le store
 (attr `dd_versions`, enregistré à la sérialisation). Voir
 `examples/get_via_zarr_backend.py` et
 `examples/get_slice_via_zarr_backend.py`.

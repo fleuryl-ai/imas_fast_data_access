@@ -447,6 +447,170 @@ def serialize_uris_to_zarr(
 # 2. API DE LECTURE HAUTE PERFORMANCE
 # =====================================================================
 
+class AosView:
+    """Vue lazy sur un tenseur AoS, partageant un tableau matérialisé unique.
+
+    Créée par ``FastImasZarrReader.view()`` : le tableau ``values`` est lu
+    une fois depuis Zarr et conservé ; les extractions ultérieures sont
+    des tranches / ``reshape`` de ce tableau, sans copie (sauf les cas où
+    plusieurs feuilles ragged doivent être fusionnées en un seul
+    ``ndarray`` : concaténation ou padding, cf. ``to_array``).
+
+    La sélection se fait en préfixe, dans l'ordre des AoS :
+    ``view.select(channel=29).select(processed_line=2)`` (ou les deux
+    d'un coup). ``select`` retourne une nouvelle ``AosView`` ; la vue
+    d'origine est inchangée et réutilisable.
+    """
+
+    def __init__(
+        self,
+        data_key: str,
+        values: np.ndarray,
+        aos_names: List[str],
+        offsets: List[np.ndarray],
+        leaf_meta: Optional[Tuple[np.ndarray, np.ndarray]] = None,
+        _next_level: int = 0,
+        _window: Tuple[int, int] = (0, 0),
+        _selection: Tuple[Optional[int], ...] = (),
+    ):
+        self._data_key = data_key
+        self._values = values
+        self._aos_names = aos_names
+        self._offsets = offsets
+        self._leaf_meta = leaf_meta
+        # _next_level : nombre de niveaux déjà fixés. _window : fenêtre
+        # (lo, hi) en coordonnées globales du niveau _next_level
+        # (hi exclusif, indice dans offsets[_next_level]).
+        self._next_level = _next_level
+        self._window = _window
+        self._selection = _selection
+
+    @property
+    def data_key(self) -> str:
+        return self._data_key
+
+    @property
+    def aos_names(self) -> List[str]:
+        return list(self._aos_names)
+
+    @property
+    def selection(self) -> Dict[str, int]:
+        return {
+            name: idx
+            for name, idx in zip(self._aos_names, self._selection)
+            if idx is not None
+        }
+
+    def __repr__(self) -> str:
+        return f"AosView({self._data_key!r}, selection={self.selection!r})"
+
+    def select(self, **indices: int) -> "AosView":
+        """Fixe le prochain niveau d'AoS (préfixe, dans l'ordre).
+
+        Retourne une nouvelle vue ; celle-ci est inchangée.
+        """
+        if not indices:
+            return self
+        unknown = set(indices) - set(self._aos_names)
+        if unknown:
+            raise ValueError(
+                f"Paramètres AoS inconnus {sorted(unknown)} pour '{self._data_key}' "
+                f"(attendus : {self._aos_names})"
+            )
+        # Préfixe obligatoire : seuls les niveaux non encore fixés, sans
+        # saut, peuvent être fixés (un niveau déjà fixé ne l'est pas deux fois).
+        expected = self._aos_names[self._next_level : self._next_level + len(indices)]
+        if set(indices) != set(expected):
+            raise ValueError(
+                f"Sélection '{sorted(indices)}' invalide pour '{self._data_key}' : "
+                f"les prochains niveaux attendus sont {expected} "
+                f"(préfixe obligatoire, dans l'ordre des AoS)"
+            )
+        window = self._window
+        selection = list(self._selection)
+        next_level = self._next_level
+        for aos_name in expected:
+            level = self._aos_names.index(aos_name)
+            idx = indices[aos_name]
+            if idx < 0 or idx >= (window[1] - window[0]):
+                raise IndexError(
+                    f"Indice {aos_name}={idx} hors limites pour '{self._data_key}' "
+                    f"(taille : {window[1] - window[0]})"
+                )
+            global_idx = window[0] + idx
+            off = self._offsets[level]
+            window = (int(off[global_idx]), int(off[global_idx + 1]))
+            selection.append(idx)
+            next_level += 1
+        return AosView(
+            self._data_key,
+            self._values,
+            self._aos_names,
+            self._offsets,
+            self._leaf_meta,
+            _next_level=next_level,
+            _window=window,
+            _selection=tuple(selection),
+        )
+
+    def _resolve_range(self) -> Tuple[int, int]:
+        """Déplie les niveaux non fixés : borne finale dans l'unité du
+        dernier niveau (lignes pour non-ragged, feuilles pour ragged)."""
+        start, end = self._window
+        for level in range(self._next_level, len(self._aos_names)):
+            off = self._offsets[level]
+            start, end = int(off[start]), int(off[end])
+        return start, end
+
+    def to_array(self, padding: bool = False):
+        """Extrait la sélection courante.
+
+        Sans copie : tranche ``values[start:end]`` (non-ragged) ou
+        ``values[lo:hi].reshape(forme)`` par feuille (ragged). Plusieurs
+        feuilles ragged hétérogènes renvoient une ``list[np.ndarray]`` de
+        vues, sauf ``padding=True`` (empilement avec zéros, copie
+        inévitable) ou formes uniformes (concaténation, copie inévitable).
+        """
+        if not self._aos_names:
+            return self._values[:]
+        start, end = self._resolve_range()
+        if self._leaf_meta is not None:
+            leaf_offsets, leaf_shapes = self._leaf_meta
+            # Tranche 1D contiguë -> reshape sans copie.
+            leaves = [
+                self._values[leaf_offsets[i] : leaf_offsets[i + 1]].reshape(
+                    tuple(int(x) for x in leaf_shapes[i])
+                )
+                for i in range(start, end)
+            ]
+            if len(leaves) == 1:
+                return leaves[0]
+            if padding:
+                if not leaves:
+                    if start < len(leaf_shapes):
+                        return np.empty(
+                            (0,) + tuple(int(x) for x in leaf_shapes[start]), dtype=self._values.dtype
+                        )
+                    return np.empty((0,), dtype=self._values.dtype)
+                if len({leaf.ndim for leaf in leaves}) != 1:
+                    raise ValueError(
+                        f"padding=True impossible pour '{self._data_key}' : "
+                        f"les feuilles sélectionnées n'ont pas toutes le même nombre de dimensions "
+                        f"({sorted({leaf.ndim for leaf in leaves})})"
+                    )
+                max_shape = tuple(
+                    max(leaf.shape[d] for leaf in leaves) for d in range(leaves[0].ndim)
+                )
+                padded = np.zeros((len(leaves),) + max_shape, dtype=self._values.dtype)
+                for i, leaf in enumerate(leaves):
+                    padded[(i,) + tuple(slice(0, d) for d in leaf.shape)] = leaf
+                return padded
+            if all(s.shape == leaves[0].shape for s in leaves):
+                return np.concatenate(leaves, axis=0)
+            return leaves
+        return self._values[start:end]
+
+
 class FastImasZarrReader:
     """
     Lecteur haute performance pour le cache Zarr CSR créé par serialize_uris_to_zarr.
@@ -536,6 +700,52 @@ class FastImasZarrReader:
 
         return self._group_cache[key]
 
+    def _resolve_tensor_meta(self, uri: str, ids_name: str, name: str, occurrence: int = 0):
+        """Valide le nom, résout l'occurrence et charge les métadonnées
+        (sérialisation à la demande si le tenseur est absent du store)."""
+        if "/" in name:
+            raise ValueError(
+                f"Le nom de tenseur ne doit pas contenir de '/' (le nom de l'IDS est passé séparément) : {name}"
+            )
+        resolved_ids_name = resolve_ids_name(ids_name, occurrence)
+        data_key = f"{resolved_ids_name}/{name}"
+        try:
+            meta = self._load_tensor_meta(uri, data_key)
+        except KeyError as original_error:
+            if not self.auto_serialize:
+                raise
+            # Erreur de sérialisation : la propager (chaînée à l'origine)
+            # plutôt que de la masquer derrière un KeyError trompeur, qui
+            # laissait croire qu'un store partiel était complet.
+            self._serialize_on_demand(uri, resolved_ids_name)
+            try:
+                meta = self._load_tensor_meta(uri, data_key)
+            except KeyError:
+                # Sérialisation réussie mais tenseur absent : KeyError d'origine.
+                raise original_error from None
+        self._touch(uri)
+        return data_key, meta
+
+    def view(self, uri: str, ids_name: str, name: str, occurrence: int = 0) -> AosView:
+        """Retourne une ``AosView`` sur le tenseur, tableau matérialisé
+        une seule fois : les extractions ultérieures via ``select()`` /
+        ``to_array()`` sont des vues sans copie (voir ``AosView``).
+        Contrairement à ``read()``, l'intégralité de ``values`` est chargée
+        en RAM dès cet appel.
+        """
+        data_key, (zarr_values, aos_names, offsets, leaf_meta) = self._resolve_tensor_meta(
+            uri, ids_name, name, occurrence
+        )
+        window = (0, len(offsets[0]) - 1) if aos_names else (0, 0)
+        return AosView(
+            data_key,
+            np.asarray(zarr_values[:]),
+            aos_names,
+            offsets,
+            leaf_meta,
+            _window=window,
+        )
+
     def read(
         self, uri: str, ids_name: str, name: str, occurrence: int = 0, padding: bool = False, **aos_indices
     ):
@@ -563,93 +773,17 @@ class FastImasZarrReader:
         et les zones manquantes sont remplies de zéros. ``padding`` est sans
         effet sur les tenseurs non-ragged (déjà un ``ndarray``) et sur une
         sélection d'une seule feuille.
+
+        Les indices doivent former un préfixe des AoS, dans l'ordre
+        (ex. ``processed_line`` sans ``channel`` est rejeté). Pour
+        matérialiser le tableau une seule fois et extraire ensuite
+        plusieurs fois sans copie, utiliser ``view()``.
         """
-        if "/" in name:
-            raise ValueError(
-                f"Le nom de tenseur ne doit pas contenir de '/' (le nom de l'IDS est passé séparément) : {name}"
-            )
-        resolved_ids_name = resolve_ids_name(ids_name, occurrence)
-        data_key = f"{resolved_ids_name}/{name}"
-        try:
-            values, aos_names, offsets, leaf_meta = self._load_tensor_meta(uri, data_key)
-        except KeyError as original_error:
-            if not self.auto_serialize:
-                raise
-            # Erreur de sérialisation : la propager (chaînée à l'origine)
-            # plutôt que de la masquer derrière un KeyError trompeur, qui
-            # laissait croire qu'un store partiel était complet.
-            self._serialize_on_demand(uri, resolved_ids_name)
-            try:
-                values, aos_names, offsets, leaf_meta = self._load_tensor_meta(uri, data_key)
-            except KeyError:
-                # Sérialisation réussie mais tenseur absent : KeyError d'origine.
-                raise original_error from None
-        self._touch(uri)
-
-        if not aos_names:
-            return values[:]
-
-        unknown = set(aos_indices) - set(aos_names)
-        if unknown:
-            raise ValueError(
-                f"Paramètres AoS inconnus {sorted(unknown)} pour '{data_key}' (attendus : {aos_names})"
-            )
-
-        start, end = 0, len(offsets[0]) - 1
-
-        for level, aos_name in enumerate(aos_names):
-            off = offsets[level]
-            if aos_name in aos_indices:
-                idx = aos_indices[aos_name]
-                if idx < 0 or idx >= (end - start):
-                    raise IndexError(
-                        f"Indice {aos_name}={idx} hors limites pour '{data_key}' (taille : {end - start})"
-                    )
-                global_idx = start + idx
-                start, end = int(off[global_idx]), int(off[global_idx + 1])
-            else:
-                start, end = int(off[start]), int(off[end])
-
-        if leaf_meta is not None:
-            # start/end sont des indices de feuilles ; values est aplati.
-            leaf_offsets, leaf_shapes = leaf_meta
-            leaves = [
-                np.ascontiguousarray(values[leaf_offsets[i]:leaf_offsets[i + 1]]).reshape(
-                    tuple(int(x) for x in leaf_shapes[i])
-                )
-                for i in range(start, end)
-            ]
-            if len(leaves) == 1:
-                return leaves[0]
-            if padding:
-                if not leaves:
-                    # Sélection vide : pas de forme maximale calculable ;
-                    # conserver au moins le nombre de dimensions d'une feuille.
-                    if start < len(leaf_shapes):
-                        return np.empty((0,) + tuple(int(x) for x in leaf_shapes[start]), dtype=values.dtype)
-                    return np.empty((0,), dtype=values.dtype)
-                if len({leaf.ndim for leaf in leaves}) != 1:
-                    raise ValueError(
-                        f"padding=True impossible pour '{data_key}' : "
-                        f"les feuilles sélectionnées n'ont pas toutes le même nombre de dimensions "
-                        f"({sorted({leaf.ndim for leaf in leaves})})"
-                    )
-                # forme_max sur la sélection demandée uniquement (pas sur le
-                # tenseur entier) : chaque feuille est placée à l'origine
-                # d'un slot, le reste du slot est laissé à zéro.
-                max_shape = tuple(
-                    max(leaf.shape[d] for leaf in leaves) for d in range(leaves[0].ndim)
-                )
-                padded = np.zeros((len(leaves),) + max_shape, dtype=values.dtype)
-                for i, leaf in enumerate(leaves):
-                    padded[(i,) + tuple(slice(0, d) for d in leaf.shape)] = leaf
-                return padded
-            if all(s.shape == leaves[0].shape for s in leaves):
-                return np.concatenate(leaves, axis=0)
-            # Formes différentes : aucune ndarray unique ne les représente.
-            return leaves  # type: ignore[return-value]
-
-        return values[start:end]
+        return (
+            self.view(uri, ids_name, name, occurrence=occurrence)
+            .select(**aos_indices)
+            .to_array(padding=padding)
+        )
 
 
 # =====================================================================

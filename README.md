@@ -136,6 +136,28 @@ reader.read(uri, "magnetics", "time")
 Sous-structure statique : un token sans `*_AOS_SHAPE` (ex. `grid` dans
 `profiles_1d[]&grid&rho_tor`) n'est pas un AoS — seul `profiles_1d` est indexable.
 
+### Vue partagée : `view()` / `AosView`
+
+Pour extraire plusieurs fois sans recopier le tableau, matérialisez-le
+une seule fois avec `view()` (contrairement à `read()`, tout `values` est
+chargé en RAM dès cet appel) puis sélectionnez en préfixe, dans l'ordre
+des AoS. `select()` retourne une nouvelle vue, sans modifier l'originale :
+
+```python
+view = reader.view(uri, "spectrometer_visible",
+                   "channel[]&grating_spectrometer&processed_line[]&radiance&data")
+leaf = view.select(channel=29, processed_line=2).to_array()  # ndarray, vue (pas de copie)
+leaf2 = view.select(channel=29).select(processed_line=1).to_array()
+leaves = view.select(channel=29).to_array()                   # ragged : list de vues
+padded = view.to_array(padding=True)                           # (nb_feuilles, *forme_max)
+```
+
+Les extractions non-ragged (`values[start:end]`) et les feuilles ragged
+uniques (`reshape`) sont des vues du tableau matérialisé (`np.shares_memory`
+vrai) ; la fusion de plusieurs feuilles ragged (`padding` / concaténation)
+copie nécessairement. Les indices doivent former un préfixe des AoS, dans
+l'ordre : `processed_line` sans `channel` est rejeté.
+
 ## Cache intelligent : sérialisation à la demande et limite de taille
 
 `FastImasZarrReader` peut remplir le cache tout seul :

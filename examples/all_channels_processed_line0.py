@@ -13,6 +13,11 @@ Le store Zarr est créé à la demande (``auto_serialize=True``, défaut) ;
 il suffit de fournir l'URI du choc 54924.
 """
 
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
 from imas_zarr_cache import FastImasZarrReader
 
 URI = "imas:hdf5?path=/afs/eufus.eu/user/g/g2lfleur/public/imasdb/west/3/54924/0"

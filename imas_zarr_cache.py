@@ -1,4 +1,5 @@
 import hashlib
+import json
 import time
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -135,6 +136,47 @@ def _evict_lru(zarr_root_path: str, max_cache_bytes: Optional[int], protected_ur
 # =====================================================================
 # 1. SÉRIALISATION : HDF5/IMAS (master.h5 + liens externes) -> ZARR CSR
 # =====================================================================
+
+def read_dd_versions_from_master(
+    master_path: "str | Path", ids_filter: Optional[List[str]] = None
+) -> Dict[str, str]:
+    """Version DD stockée par IDS, lue dans ``master.h5``.
+
+    Le dataset ``ids_properties&version_put&data_dictionary`` est un
+    dataset texte : il n'est pas sérialisé en Zarr, mais sa version est
+    enregistrée (attr JSON ``dd_versions`` du groupe shot) pour permettre
+    à un backend lecture seule de répondre à ``read_dd_version()`` sans
+    passer par imas-core.
+    """
+    versions: Dict[str, str] = {}
+    with h5py.File(master_path, "r") as hf:
+        for ids_name in hf.keys():
+            if ids_filter is not None and ids_name not in ids_filter:
+                continue
+            try:
+                grp = hf[ids_name]
+                if not isinstance(grp, h5py.Group):
+                    continue
+                raw = grp["ids_properties&version_put&data_dictionary"][()]
+            except Exception:
+                continue
+            if isinstance(raw, bytes):
+                raw = raw.decode("utf-8", errors="replace")
+            versions[ids_name] = str(raw)
+    return versions
+
+
+def _backfill_dd_versions(root, store_key: str, uri: str) -> None:
+    """Complète l'attr ``dd_versions`` d'un store déjà sérialisé (best-effort)."""
+    if "dd_versions" in root[store_key].attrs:
+        return
+    try:
+        master_file = parse_imas_hdf5_uri(uri) / "master.h5"
+        versions = read_dd_versions_from_master(master_file)
+    except Exception:
+        return
+    if versions:
+        root[store_key].attrs["dd_versions"] = json.dumps(versions)
 
 def _convert_dataset_to_zarr_csr(
     hf: h5py.File,
@@ -359,12 +401,14 @@ def serialize_uris_to_zarr(
             if existing_filter is None or effective_ids_filter == existing_filter:
                 print(f"[SKIP] {uri} déjà sérialisée dans {zarr_root_path} (même filtre d'IDS)")
                 uri_map[uri] = store_key
+                _backfill_dd_versions(root, store_key, uri)
                 continue
         elif store_key in root and not force:
             existing = root[store_key].attrs.get("ids_filter", None)
             if existing == effective_ids_filter:
                 print(f"[SKIP] {uri} déjà sérialisée dans {zarr_root_path} (même filtre d'IDS)")
                 uri_map[uri] = store_key
+                _backfill_dd_versions(root, store_key, uri)
                 continue
             print(f"[WARN] {uri} déjà sérialisée avec un filtre différent ({existing}) : ré-sérialisation")
         if store_key in root and not additive:
@@ -419,6 +463,10 @@ def serialize_uris_to_zarr(
                         continue
                     grp.visititems(lambda rel, obj, _ids=ids_name: _visit(rel, obj, _ids))
 
+                dd_versions = read_dd_versions_from_master(
+                    master_file, effective_ids_filter
+                )
+
         except Exception:
             # Nettoyage : ne laisser ni groupe shot partiel (nouveau) ni
             # tenseurs partiels d'un IDS additif, sinon le prochain appel
@@ -432,6 +480,12 @@ def serialize_uris_to_zarr(
             raise
         shot_group.attrs["uri"] = uri
         shot_group.attrs["ids_filter"] = effective_ids_filter
+        # Version DD stockée par IDS (les datasets texte ne sont pas sérialisés).
+        if dd_versions:
+            existing = shot_group.attrs.get("dd_versions")
+            merged = json.loads(existing) if existing else {}
+            merged.update(dd_versions)
+            shot_group.attrs["dd_versions"] = json.dumps(merged)
         shot_group.attrs["last_accessed"] = time.time()
         uri_map[uri] = store_key
         print(f"[SERIALIZE] {store_key}: {n_serialized} tenseurs, {n_skipped_text} datasets texte ignorés")
@@ -500,6 +554,16 @@ class AosView:
             for name, idx in zip(self._aos_names, self._selection)
             if idx is not None
         }
+
+    def next_level_size(self) -> int:
+        """Nombre d'éléments du prochain AoS à fixer (0 si tout est fixé).
+
+        ``_window`` est déjà exprimé dans les coordonnées globales du
+        niveau courant : la taille est ``window[1] - window[0]``.
+        """
+        if self._next_level >= len(self._aos_names):
+            return 0
+        return self._window[1] - self._window[0]
 
     def __repr__(self) -> str:
         return f"AosView({self._data_key!r}, selection={self.selection!r})"
@@ -663,6 +727,25 @@ class FastImasZarrReader:
             self._last_touch[uri] = now
         except Exception:
             pass
+
+    def dd_versions(self, uri: str) -> Dict[str, str]:
+        """Versions DD stockées par IDS (attr ``dd_versions`` du groupe shot).
+
+        Dictionnaire vide si le store est absent ou l'attr pas encore
+        enregistré (les lectures ne lèvent pas d'erreur : c'est au backend
+        de décider quoi faire)."""
+        if self.root is None:
+            return {}
+        try:
+            raw = self.root[uri_to_store_key(uri)].attrs.get("dd_versions")
+        except Exception:
+            return {}
+        if not raw:
+            return {}
+        try:
+            return json.loads(raw)
+        except (TypeError, ValueError):
+            return {}
 
     def _serialize_on_demand(self, uri: str, resolved_ids_name: str) -> None:
         """Sérialise uniquement l'IDS demandé, en mode additif, puis rouvre le store."""

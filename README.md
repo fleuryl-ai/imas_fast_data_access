@@ -136,6 +136,30 @@ reader.read(uri, "magnetics", "time")
 Sous-structure statique : un token sans `*_AOS_SHAPE` (ex. `grid` dans
 `profiles_1d[]&grid&rho_tor`) n'est pas un AoS — seul `profiles_1d` est indexable.
 
+### Backend Zarr pour `DBEntry.get()` (`imas_zarr_backend`)
+
+Sans modifier IMAS-Python, `install()` monkeypatche
+`DBEntry._select_implementation` : les URI contenant `zarr_store=...`
+sont routées vers `ZarrDBEntryImpl`, les autres suivent le chemin
+imas-core d'origine (restaurer avec `uninstall()`).
+
+```python
+import imas
+from imas_zarr_backend import install
+
+install()
+uri = "imas:hdf5?path=/data/west/54924/0;zarr_store=/tmp/test_imas_cache.zarr"
+with imas.DBEntry(uri, "r", dd_version="3.35.0") as db:
+    ids = db.get("spectrometer_visible")  # lu depuis le store Zarr
+```
+
+`get()` complet uniquement (lecture seule) : `lazy=True`,
+`get_slice()`/`get_sample()`, `put()` et la conversion de version DD
+lèvent `NotImplementedError`. Les datasets texte (`name`, `identifier`,
+...) ne sont pas sérialisés. `read_dd_version()` est lu dans le store
+(attr `dd_versions`, enregistré à la sérialisation). Voir
+`examples/get_via_zarr_backend.py`.
+
 ### Vue partagée : `view()` / `AosView`
 
 Pour extraire plusieurs fois sans recopier le tableau, matérialisez-le

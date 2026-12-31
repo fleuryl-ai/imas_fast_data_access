@@ -323,6 +323,11 @@ def _convert_dataset_to_zarr_csr(
             count = int(np.asarray(aos_shapes[level][index_prefix]).ravel()[0])
             # Ce compte appartient au niveau parent (level-1).
             children_counts[level - 1].append(count)
+        # `AOS_SHAPE` dit combien d'éléments le parent *devrait* avoir ;
+        # le dataset ne stocke que le maximum des parents remplis
+        # (ex. grids_ggd : parent 2 déclare 13857 objets, l'axe n'en
+        # tient que 7229). Ne jamais marcher au-delà de l'axe stocké.
+        count = min(count, raw_data.shape[level])
 
         for idx in range(count):
             walk(level + 1, index_prefix + (idx,))

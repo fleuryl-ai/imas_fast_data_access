@@ -23,4 +23,4 @@ dev = ["pytest"]
 imas-zarr-serialize = "cli:main"
 
 [tool.setuptools]
-py-modules = ["imas_zarr_cache", "cli"]
+py-modules = ["imas_zarr_cache", "imas_zarr_backend", "imas_zarr_slices", "cli"]
